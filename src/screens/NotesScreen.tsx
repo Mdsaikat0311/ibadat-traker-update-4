@@ -1,15 +1,44 @@
-import React, { useState, useCallback } from 'react';
-import { BookOpen, NotebookText, Trash2, Lock, Library, ChevronRight, Bookmark } from 'lucide-react';
+import React, { useState, useCallback, useEffect } from 'react';
+import {
+  BookOpen,
+  NotebookText,
+  Trash2,
+  Lock,
+  Library,
+  Download,
+  CheckCircle2,
+  Plus,
+  Loader2,
+  Link2,
+  AlertCircle,
+  X,
+  Search,
+  FolderOpen,
+  ChevronDown,
+  ChevronUp
+} from 'lucide-react';
 import { DuaNote } from '../types/ibadat';
 import { CustomAlertDialog } from '../components/dialogs/CustomAlertDialog';
 import {
   PDF_BOOKS,
+  PDF_FOLDER_ORDER,
   PdfBook,
   PdfReadingProgress,
   getPdfReadingProgress,
   toBnDigits
 } from '../data/pdfBooksData';
+import { getBookCoverImage } from '../data/pdfBookCovers';
 import { PdfBookReaderModal } from '../components/pdf/PdfBookReaderModal';
+import {
+  DownloadedPdfMeta,
+  addCustomDriveBook,
+  deleteDownloadedPdfData,
+  downloadBookPdfToApp,
+  formatBytesBn,
+  getAllDownloadedPdfMetaMap,
+  getCustomPdfBooks,
+  removeCustomPdfBook
+} from '../services/pdfStorageService';
 
 interface NotesScreenProps {
   duaNotes: DuaNote[];
@@ -27,14 +56,105 @@ export const NotesScreen: React.FC<NotesScreenProps> = ({
   const [textInput, setTextInput] = useState('');
   const [noteToDelete, setNoteToDelete] = useState<{ id: string; title: string } | null>(null);
 
+  const [customPdfBooks, setCustomPdfBooks] = useState<PdfBook[]>(() => getCustomPdfBooks());
+  const allPdfBooks = React.useMemo(
+    () => [...PDF_BOOKS, ...customPdfBooks],
+    [customPdfBooks]
+  );
+
   const [activePdfBook, setActivePdfBook] = useState<PdfBook | null>(null);
+  const [downloadedMetaMap, setDownloadedMetaMap] = useState<Record<string, DownloadedPdfMeta>>({});
+  const [downloadingMap, setDownloadingMap] = useState<
+    Record<string, { pct: number; loadedBytes: number; totalBytes?: number }>
+  >({});
+  const [downloadErrorMap, setDownloadErrorMap] = useState<Record<string, string>>({});
+
+  // Add Google Drive public book form state
+  const [showAddDriveForm, setShowAddDriveForm] = useState(false);
+  const [driveTitleInput, setDriveTitleInput] = useState('');
+  const [driveAuthorInput, setDriveAuthorInput] = useState('');
+  const [driveLinkInput, setDriveLinkInput] = useState('');
+  const [driveFormError, setDriveFormError] = useState<string | null>(null);
+
+  // Collapse to top 4 books by default, expand all folders on "Show All Books"
+  const [showAllBooks, setShowAllBooks] = useState(false);
+
+  // Search and folder filter for the PDF books section
+  const [bookSearchQuery, setBookSearchQuery] = useState('');
+  const [selectedBookCategory, setSelectedBookCategory] = useState<string>('সব');
+
+  const bookCategories = React.useMemo(() => {
+    const folders = PDF_FOLDER_ORDER.filter((folder) =>
+      allPdfBooks.some((b) => b.folderName === folder)
+    );
+    return ['সব', 'ডাউনলোডকৃত', ...folders];
+  }, [allPdfBooks]);
+
+  const filteredPdfBooks = React.useMemo(() => {
+    const q = bookSearchQuery.trim().toLowerCase();
+    return allPdfBooks.filter((book) => {
+      if (selectedBookCategory === 'ডাউনলোডকৃত') {
+        if (!downloadedMetaMap[book.id]) return false;
+      } else if (selectedBookCategory !== 'সব' && book.folderName !== selectedBookCategory) {
+        return false;
+      }
+      if (!q) return true;
+      return (
+        book.title.toLowerCase().includes(q) ||
+        book.folderName.toLowerCase().includes(q) ||
+        book.categoryLabel.toLowerCase().includes(q)
+      );
+    });
+  }, [allPdfBooks, bookSearchQuery, selectedBookCategory, downloadedMetaMap]);
+
+  const groupedBooksByFolder = React.useMemo(() => {
+    const groups: Array<{ folderName: string; books: PdfBook[] }> = [];
+    const seen = new Set<string>();
+
+    for (const folder of PDF_FOLDER_ORDER) {
+      const books = filteredPdfBooks.filter((b) => b.folderName === folder);
+      if (books.length > 0) {
+        groups.push({ folderName: folder, books });
+        seen.add(folder);
+      }
+    }
+
+    for (const book of filteredPdfBooks) {
+      if (!seen.has(book.folderName)) {
+        seen.add(book.folderName);
+        groups.push({
+          folderName: book.folderName,
+          books: filteredPdfBooks.filter((b) => b.folderName === book.folderName)
+        });
+      }
+    }
+
+    return groups;
+  }, [filteredPdfBooks]);
+
+  const visibleFolderGroups = React.useMemo(() => {
+    if (showAllBooks) return groupedBooksByFolder;
+    const firstGroup = groupedBooksByFolder[0];
+    if (!firstGroup) return [];
+    return [{ folderName: firstGroup.folderName, books: firstGroup.books.slice(0, 4) }];
+  }, [showAllBooks, groupedBooksByFolder]);
+
   const [pdfProgressMap, setPdfProgressMap] = useState<Record<string, PdfReadingProgress>>(() => {
     const initial: Record<string, PdfReadingProgress> = {};
-    PDF_BOOKS.forEach((b) => {
+    [...PDF_BOOKS, ...getCustomPdfBooks()].forEach((b) => {
       initial[b.id] = getPdfReadingProgress(b.id, b.totalPages);
     });
     return initial;
   });
+
+  const refreshDownloadedMeta = useCallback(async () => {
+    const meta = await getAllDownloadedPdfMetaMap();
+    setDownloadedMetaMap(meta);
+  }, []);
+
+  useEffect(() => {
+    refreshDownloadedMeta();
+  }, [refreshDownloadedMeta]);
 
   const handlePdfProgressUpdate = useCallback((bookId: string, progress: PdfReadingProgress) => {
     setPdfProgressMap((prev) => ({
@@ -42,6 +162,105 @@ export const NotesScreen: React.FC<NotesScreenProps> = ({
       [bookId]: progress
     }));
   }, []);
+
+  const handleOpenOrDownloadBook = useCallback(
+    async (book: PdfBook) => {
+      if (downloadingMap[book.id]) return;
+
+      // If already downloaded inside app, open PDF preview immediately
+      if (downloadedMetaMap[book.id]) {
+        setActivePdfBook(book);
+        return;
+      }
+
+      // Otherwise download into app storage first, then open preview automatically
+      setDownloadErrorMap((prev) => {
+        const copy = { ...prev };
+        delete copy[book.id];
+        return copy;
+      });
+      setDownloadingMap((prev) => ({
+        ...prev,
+        [book.id]: { pct: 0, loadedBytes: 0 }
+      }));
+
+      try {
+        await downloadBookPdfToApp(book, (pct, loadedBytes, totalBytes) => {
+          setDownloadingMap((prev) => ({
+            ...prev,
+            [book.id]: { pct, loadedBytes, totalBytes }
+          }));
+        });
+
+        await refreshDownloadedMeta();
+        setDownloadingMap((prev) => {
+          const copy = { ...prev };
+          delete copy[book.id];
+          return copy;
+        });
+
+        // Open preview reader immediately after download completes
+        setActivePdfBook(book);
+      } catch (err: any) {
+        setDownloadingMap((prev) => {
+          const copy = { ...prev };
+          delete copy[book.id];
+          return copy;
+        });
+        setDownloadErrorMap((prev) => ({
+          ...prev,
+          [book.id]:
+            err?.message ||
+            'বইটি ডাউনলোড করা যায়নি। অনুগ্রহ করে পাবলিক গুগল ড্রাইভ লিংক যাচাই করুন।'
+        }));
+      }
+    },
+    [downloadingMap, downloadedMetaMap, refreshDownloadedMeta]
+  );
+
+  const handleAddDriveBookSubmit = (e: React.FormEvent) => {
+    e.preventDefault();
+    setDriveFormError(null);
+    if (!driveTitleInput.trim()) {
+      setDriveFormError('অনুগ্রহ করে বইয়ের নাম লিখুন।');
+      return;
+    }
+    if (!driveLinkInput.trim()) {
+      setDriveFormError('অনুগ্রহ করে গুগল ড্রাইভের পাবলিক লিংক দিন।');
+      return;
+    }
+
+    try {
+      const added = addCustomDriveBook({
+        title: driveTitleInput,
+        author: driveAuthorInput,
+        driveLink: driveLinkInput
+      });
+      setCustomPdfBooks(getCustomPdfBooks());
+      setDriveTitleInput('');
+      setDriveAuthorInput('');
+      setDriveLinkInput('');
+      setShowAddDriveForm(false);
+      // Immediately start downloading and open preview once added
+      handleOpenOrDownloadBook(added);
+    } catch (err: any) {
+      setDriveFormError(err?.message || 'সঠিক গুগল ড্রাইভ পাবলিক লিংক দিন।');
+    }
+  };
+
+  const handleRemoveOfflineOrCustomBook = async (
+    e: React.MouseEvent,
+    book: PdfBook
+  ) => {
+    e.stopPropagation();
+    if (book.isCustomDriveBook) {
+      const next = await removeCustomPdfBook(book.id);
+      setCustomPdfBooks(next);
+    } else {
+      await deleteDownloadedPdfData(book.id);
+    }
+    await refreshDownloadedMeta();
+  };
 
   const manualNotes = React.useMemo(() => {
     const map = new Map<string, DuaNote>();
@@ -140,6 +359,348 @@ export const NotesScreen: React.FC<NotesScreenProps> = ({
         </form>
       </div>
 
+      {/* Dedicated Important Hadith & Islamic PDF Books Section */}
+      <div className="pt-1">
+        <div className="flex items-center justify-between gap-2 mb-2.5">
+          <h2 className="text-base font-bold text-gray-800 flex items-center min-w-0">
+            <Library className="w-4 h-4 mr-2 text-emerald-700 shrink-0" />
+            <span className="truncate">
+              গুরুত্বপূর্ণ হাদিস ও পিডিএফ বইসমূহ ({toBnDigits(allPdfBooks.length)})
+            </span>
+          </h2>
+
+          <button
+            type="button"
+            onClick={() => {
+              setDriveFormError(null);
+              setShowAddDriveForm((prev) => !prev);
+            }}
+            className="shrink-0 inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-emerald-50 hover:bg-emerald-100 text-emerald-800 border border-emerald-200 text-xs font-semibold transition cursor-pointer"
+          >
+            {showAddDriveForm ? (
+              <>
+                <X className="w-3.5 h-3.5" />
+                <span>বন্ধ</span>
+              </>
+            ) : (
+              <>
+                <Plus className="w-3.5 h-3.5" />
+                <span>ড্রাইভ লিংক</span>
+              </>
+            )}
+          </button>
+        </div>
+
+        {/* Inline Google Drive Public Link Form */}
+        {showAddDriveForm && (
+          <form
+            onSubmit={handleAddDriveBookSubmit}
+            className="mb-3 p-3.5 rounded-2xl bg-emerald-50/70 border border-emerald-200 space-y-2.5"
+          >
+            <div className="flex items-center gap-1.5 text-xs font-bold text-emerald-900">
+              <Link2 className="w-3.5 h-3.5 text-emerald-700" />
+              <span>গুগল ড্রাইভ পাবলিক পিডিএফ বই যোগ করুন</span>
+            </div>
+
+            <input
+              type="text"
+              value={driveTitleInput}
+              onChange={(e) => setDriveTitleInput(e.target.value)}
+              placeholder="বইয়ের নাম লিখুন (যেমন: রাহীকুল মাখতূম)"
+              className="w-full px-3 py-2 text-xs rounded-xl bg-white border border-emerald-200 text-gray-800 placeholder-gray-400 focus:outline-none focus:border-emerald-500"
+            />
+
+            <input
+              type="text"
+              value={driveAuthorInput}
+              onChange={(e) => setDriveAuthorInput(e.target.value)}
+              placeholder="লেখক / সংকলক (ঐচ্ছিক)"
+              className="w-full px-3 py-2 text-xs rounded-xl bg-white border border-emerald-200 text-gray-800 placeholder-gray-400 focus:outline-none focus:border-emerald-500"
+            />
+
+            <input
+              type="url"
+              value={driveLinkInput}
+              onChange={(e) => setDriveLinkInput(e.target.value)}
+              placeholder="গুগল ড্রাইভ পাবলিক লিংক (https://drive.google.com/file/d/...)"
+              className="w-full px-3 py-2 text-xs rounded-xl bg-white border border-emerald-200 text-gray-800 placeholder-gray-400 focus:outline-none focus:border-emerald-500"
+            />
+
+            {driveFormError && (
+              <p className="text-[11px] text-red-600 font-medium flex items-center gap-1">
+                <AlertCircle className="w-3.5 h-3.5 shrink-0" />
+                <span>{driveFormError}</span>
+              </p>
+            )}
+
+            <div className="flex items-center justify-between gap-2 pt-0.5">
+              <span className="text-[10px] text-emerald-800/80">
+                ড্রাইভ লিংক অবশ্যই Public (Anyone with the link) হতে হবে
+              </span>
+              <button
+                type="submit"
+                className="shrink-0 px-3.5 py-1.5 rounded-lg bg-emerald-700 hover:bg-emerald-800 text-white text-xs font-bold transition cursor-pointer shadow-xs"
+              >
+                যুক্ত ও ডাউনলোড
+              </button>
+            </div>
+          </form>
+        )}
+
+        {/* Book Search & Folder Filter (shown when expanded) */}
+        {showAllBooks && (
+          <div className="mb-3 space-y-2">
+            <div className="relative">
+              <Search className="w-3.5 h-3.5 text-gray-400 absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none" />
+              <input
+                type="text"
+                value={bookSearchQuery}
+                onChange={(e) => setBookSearchQuery(e.target.value)}
+                placeholder="বইয়ের নাম দিয়ে খুঁজুন..."
+                className="w-full pl-8 pr-8 py-2 text-xs rounded-xl bg-white border border-gray-200 text-gray-800 placeholder-gray-400 focus:outline-none focus:border-emerald-500"
+              />
+              {bookSearchQuery && (
+                <button
+                  type="button"
+                  onClick={() => setBookSearchQuery('')}
+                  className="absolute right-2.5 top-1/2 -translate-y-1/2 text-gray-400 hover:text-gray-600 cursor-pointer"
+                  aria-label="খোঁজা পরিষ্কার করুন"
+                >
+                  <X className="w-3.5 h-3.5" />
+                </button>
+              )}
+            </div>
+
+            <div className="flex items-center gap-1.5 overflow-x-auto pb-1 no-scrollbar">
+              {bookCategories.map((cat) => {
+                const isActive = selectedBookCategory === cat;
+                const count =
+                  cat === 'সব'
+                    ? allPdfBooks.length
+                    : cat === 'ডাউনলোডকৃত'
+                    ? Object.keys(downloadedMetaMap).length
+                    : allPdfBooks.filter((b) => b.folderName === cat).length;
+
+                return (
+                  <button
+                    key={cat}
+                    type="button"
+                    onClick={() => setSelectedBookCategory(cat)}
+                    className={`shrink-0 px-2.5 py-1 rounded-lg text-[11px] font-semibold border transition cursor-pointer ${
+                      isActive
+                        ? 'bg-emerald-700 text-white border-emerald-700 shadow-xs'
+                        : 'bg-white text-gray-600 border-gray-200 hover:border-emerald-400 hover:text-emerald-800'
+                    }`}
+                  >
+                    {cat} ({toBnDigits(count)})
+                  </button>
+                );
+              })}
+            </div>
+          </div>
+        )}
+
+        <div className="space-y-3.5">
+          {visibleFolderGroups.length === 0 ? (
+            <div className="p-5 bg-white border border-gray-200 rounded-2xl text-center text-xs text-gray-500">
+              {selectedBookCategory === 'ডাউনলোডকৃত'
+                ? 'এখনও কোনো বই অ্যাপে ডাউনলোড করা হয়নি। যেকোনো বইয়ে ক্লিক করে ডাউনলোড করুন।'
+                : 'আপনার খোঁজা অনুযায়ী কোনো বই পাওয়া যায়নি।'}
+            </div>
+          ) : (
+            visibleFolderGroups.map((group) => {
+              const totalFolderCount = allPdfBooks.filter((b) => b.folderName === group.folderName).length;
+              const folderErrors = group.books
+                .map((b) => ({ book: b, err: downloadErrorMap[b.id] }))
+                .filter((x) => Boolean(x.err));
+
+              return (
+                <div
+                  key={group.folderName}
+                  className="rounded-2xl bg-white border border-emerald-200/90 p-3 shadow-xs space-y-2.5"
+                >
+                  {/* Folder Section Divider Header */}
+                  <div className="flex items-center justify-between gap-2 pb-2 border-b border-emerald-100">
+                    <div className="flex items-center gap-1.5 min-w-0">
+                      <span className="w-6 h-6 rounded-lg bg-emerald-50 border border-emerald-200 flex items-center justify-center text-emerald-700 shrink-0">
+                        <FolderOpen className="w-3.5 h-3.5" />
+                      </span>
+                      <h3 className="text-xs font-bold text-emerald-950 truncate">
+                        {group.folderName}
+                      </h3>
+                    </div>
+                    <span className="text-[10px] font-bold px-2 py-0.5 rounded-md bg-emerald-50 text-emerald-800 border border-emerald-200 shrink-0">
+                      {toBnDigits(showAllBooks ? group.books.length : totalFolderCount)}টি বই
+                    </span>
+                  </div>
+
+                  {/* Strictly 4 Books Per Row Grid */}
+                  <div className="grid grid-cols-4 gap-2">
+                    {group.books.map((book) => {
+                      const downloadedMeta = downloadedMetaMap[book.id];
+                      const isDownloaded = Boolean(downloadedMeta);
+                      const downloadProgress = downloadingMap[book.id];
+                      const isDownloading = Boolean(downloadProgress);
+                      const progress = pdfProgressMap[book.id] || getPdfReadingProgress(book.id, book.totalPages);
+                      const total = downloadedMeta?.totalPages || progress.totalPages || book.totalPages;
+                      const hasStarted = progress.updatedAt > 0 && progress.page > 1 && total > 1;
+
+                      return (
+                        <div
+                          key={book.id}
+                          role="button"
+                          tabIndex={0}
+                          onClick={() => handleOpenOrDownloadBook(book)}
+                          onKeyDown={(e) => {
+                            if (e.key === 'Enter' || e.key === ' ') {
+                              e.preventDefault();
+                              handleOpenOrDownloadBook(book);
+                            }
+                          }}
+                          className="flex flex-col items-center cursor-pointer group select-none"
+                          title={book.title}
+                        >
+                          {/* Compact 3:4 Book Cover Image */}
+                          <div className="w-full aspect-[3/4] rounded-xl overflow-hidden shadow-xs relative border border-emerald-900/30 bg-emerald-950 group-hover:ring-2 group-hover:ring-emerald-500 transition-all">
+                            <img
+                              src={getBookCoverImage(book.coverTheme)}
+                              alt={book.title}
+                              referrerPolicy="no-referrer"
+                              className="absolute inset-0 w-full h-full object-cover group-hover:scale-105 transition-transform duration-300"
+                            />
+                            <div className="absolute inset-0 bg-gradient-to-t from-black/90 via-black/30 to-black/20" />
+                            <div className="absolute inset-y-0 left-0 w-1 bg-gradient-to-b from-amber-300 via-amber-400 to-amber-600 opacity-90" />
+
+                            {/* Top Status & Remove Action */}
+                            <div className="relative z-10 flex items-start justify-between p-1">
+                              {(isDownloaded || book.isCustomDriveBook) && !isDownloading ? (
+                                <button
+                                  type="button"
+                                  onClick={(e) => handleRemoveOfflineOrCustomBook(e, book)}
+                                  title={book.isCustomDriveBook ? 'বইটি তালিকা থেকে সরান' : 'অফলাইন ফাইল মুছুন'}
+                                  className="w-4 h-4 rounded-full bg-black/55 hover:bg-red-600 text-white/90 flex items-center justify-center transition cursor-pointer"
+                                >
+                                  <X className="w-2.5 h-2.5" />
+                                </button>
+                              ) : (
+                                <span />
+                              )}
+
+                              {isDownloading ? (
+                                <span className="w-4 h-4 rounded-full bg-teal-600/90 text-white flex items-center justify-center shadow-xs">
+                                  <Loader2 className="w-2.5 h-2.5 animate-spin" />
+                                </span>
+                              ) : isDownloaded ? (
+                                <span
+                                  className="w-4 h-4 rounded-full bg-emerald-500 text-white flex items-center justify-center shadow-xs"
+                                  title="অ্যাপে ডাউনলোডকৃত"
+                                >
+                                  <CheckCircle2 className="w-3 h-3" />
+                                </span>
+                              ) : (
+                                <span
+                                  className="w-4 h-4 rounded-full bg-black/55 text-amber-200 flex items-center justify-center shadow-xs"
+                                  title="ডাউনলোড করে পড়ুন"
+                                >
+                                  <Download className="w-2.5 h-2.5" />
+                                </span>
+                              )}
+                            </div>
+
+                            {/* Center Downloading Overlay */}
+                            {isDownloading && (
+                              <div className="absolute inset-0 z-10 bg-black/55 flex flex-col items-center justify-center px-1 text-center">
+                                <Loader2 className="w-4 h-4 text-teal-300 animate-spin mb-0.5" />
+                                <span className="text-[9px] font-bold text-white">
+                                  {downloadProgress.pct > 0
+                                    ? `${toBnDigits(downloadProgress.pct)}%`
+                                    : formatBytesBn(downloadProgress.loadedBytes)}
+                                </span>
+                              </div>
+                            )}
+
+                            {/* Cover Bottom Title Plaque */}
+                            <div className="absolute inset-x-0 bottom-0 z-10 p-1.5 pl-2">
+                              <p className="text-[9px] font-bold leading-tight text-amber-50 line-clamp-2 drop-shadow-xs">
+                                {book.title}
+                              </p>
+                              {hasStarted && !isDownloading && (
+                                <p className="text-[8px] text-emerald-300 font-semibold mt-0.5">
+                                  পৃঃ {toBnDigits(progress.page)}
+                                </p>
+                              )}
+                            </div>
+
+                            {/* Bottom Progress Strip if Downloading */}
+                            {isDownloading && (
+                              <div className="absolute inset-x-0 bottom-0 z-20 h-1 bg-black/40">
+                                <div
+                                  className="h-full bg-teal-400 transition-all duration-200"
+                                  style={{ width: `${Math.max(10, downloadProgress.pct || 25)}%` }}
+                                />
+                              </div>
+                            )}
+                          </div>
+
+                          {/* Book Title Only (No Extra Description) */}
+                          <p className="mt-1 text-[10px] font-semibold text-gray-800 group-hover:text-emerald-800 leading-tight text-center line-clamp-2 w-full px-0.5">
+                            {book.title}
+                          </p>
+                        </div>
+                      );
+                    })}
+                  </div>
+
+                  {/* Show download errors only if any book in this folder failed */}
+                  {folderErrors.length > 0 && (
+                    <div className="space-y-1 pt-1">
+                      {folderErrors.map(({ book, err }) => (
+                        <p
+                          key={book.id}
+                          className="text-[10.5px] text-red-600 font-medium flex items-start gap-1 bg-red-50 border border-red-100 rounded-lg px-2 py-1"
+                        >
+                          <AlertCircle className="w-3.5 h-3.5 shrink-0 mt-0.5" />
+                          <span>
+                            <strong>{book.title}:</strong> {err}
+                          </span>
+                        </p>
+                      ))}
+                    </div>
+                  )}
+                </div>
+              );
+            })
+          )}
+
+          {/* Show All Books / Collapse Toggle Button */}
+          {allPdfBooks.length > 4 && (
+            <button
+              type="button"
+              onClick={() => {
+                if (showAllBooks) {
+                  setBookSearchQuery('');
+                  setSelectedBookCategory('সব');
+                }
+                setShowAllBooks((prev) => !prev);
+              }}
+              className="w-full py-2.5 px-4 rounded-xl bg-emerald-50 hover:bg-emerald-100 border border-emerald-200 text-emerald-900 text-xs font-bold flex items-center justify-center gap-1.5 transition cursor-pointer shadow-xs"
+            >
+              {showAllBooks ? (
+                <>
+                  <ChevronUp className="w-4 h-4 text-emerald-700" />
+                  <span>সংক্ষিপ্ত করুন (উপরের ৪টি বই দেখুন)</span>
+                </>
+              ) : (
+                <>
+                  <span>সব বই দেখুন ({toBnDigits(allPdfBooks.length)}টি) · Show All Books</span>
+                  <ChevronDown className="w-4 h-4 text-emerald-700" />
+                </>
+              )}
+            </button>
+          )}
+        </div>
+      </div>
+
       {/* Manual Notes */}
       <div>
         <h2 className="text-base font-bold text-gray-800 mb-2.5 flex items-center">
@@ -154,96 +715,6 @@ export const NotesScreen: React.FC<NotesScreenProps> = ({
           ) : (
             manualNotes.map(renderNoteCard)
           )}
-        </div>
-      </div>
-
-      {/* Dedicated Important Hadith & Islamic PDF Books Section */}
-      <div className="pt-1">
-        <h2 className="text-base font-bold text-gray-800 mb-2.5 flex items-center">
-          <Library className="w-4 h-4 mr-2 text-emerald-700" />
-          <span>গুরুত্বপূর্ণ হাদিস ও পিডিএফ বইসমূহ ({toBnDigits(PDF_BOOKS.length)})</span>
-        </h2>
-
-        <div className="grid grid-cols-1 gap-3">
-          {PDF_BOOKS.map((book) => {
-            const progress = pdfProgressMap[book.id] || getPdfReadingProgress(book.id, book.totalPages);
-            const hasStarted = progress.updatedAt > 0 && progress.page > 1;
-            const total = progress.totalPages || book.totalPages;
-            const pct = Math.max(1, Math.min(100, Math.round((progress.page / total) * 100)));
-
-            return (
-              <button
-                key={book.id}
-                type="button"
-                onClick={() => setActivePdfBook(book)}
-                className="w-full text-left rounded-2xl bg-white border border-emerald-200 hover:border-emerald-500 hover:shadow-md transition-all p-3.5 shadow-xs cursor-pointer group"
-              >
-                <div className="flex items-stretch gap-3.5">
-                  {/* Islamic Hardcover Book Thumbnail */}
-                  <div className="w-16 sm:w-20 shrink-0 rounded-xl bg-gradient-to-br from-emerald-800 via-teal-900 to-emerald-950 p-2 flex flex-col justify-between text-white shadow-sm relative overflow-hidden border border-emerald-700/60">
-                    <div className="absolute inset-y-0 left-0 w-1.5 bg-amber-400/75" />
-                    <div className="pl-1.5">
-                      <BookOpen className="w-4 h-4 text-amber-300" />
-                    </div>
-                    <div className="pl-1.5 space-y-0.5">
-                      <p className="text-[10px] font-bold leading-tight text-amber-100 line-clamp-3">
-                        {book.title}
-                      </p>
-                      <p className="text-[8px] text-emerald-200/80">
-                        {toBnDigits(total)} পৃষ্ঠা
-                      </p>
-                    </div>
-                  </div>
-
-                  {/* Book Details & Reading Memory */}
-                  <div className="flex-1 min-w-0 flex flex-col justify-between py-0.5">
-                    <div>
-                      <div className="flex items-start justify-between gap-2">
-                        <h3 className="text-[15px] font-bold text-gray-900 group-hover:text-emerald-800 transition-colors leading-snug">
-                          {book.title}
-                        </h3>
-                        <ChevronRight className="w-4 h-4 text-emerald-700 shrink-0 mt-0.5 group-hover:translate-x-0.5 transition-transform" />
-                      </div>
-
-                      <p className="text-xs text-emerald-800 font-medium mt-0.5 truncate">
-                        {book.author}
-                      </p>
-                      <p className="text-[11px] text-gray-500 mt-1 line-clamp-2 leading-relaxed">
-                        {book.subtitle}
-                      </p>
-                    </div>
-
-                    {/* Reading Progress & Metadata */}
-                    <div className="mt-2.5 pt-2 border-t border-gray-100 space-y-1.5">
-                      <div className="flex items-center justify-between text-[11px] gap-2">
-                        <span className="text-emerald-800 font-semibold truncate">
-                          {hasStarted
-                            ? `সর্বশেষ পড়া: পৃষ্ঠা ${toBnDigits(progress.page)} / ${toBnDigits(total)}`
-                            : `মোট ${toBnDigits(total)} পৃষ্ঠা · নতুন ট্যাবে পড়ুন`}
-                        </span>
-                        <span className="text-emerald-700 font-bold shrink-0 flex items-center gap-1">
-                          {progress.bookmarks.length > 0 && (
-                            <span className="inline-flex items-center gap-0.5 text-amber-700 mr-1.5">
-                              <Bookmark className="w-3 h-3 fill-current" />
-                              {toBnDigits(progress.bookmarks.length)}
-                            </span>
-                          )}
-                          <span>{hasStarted ? 'চালিয়ে যান' : 'পড়া শুরু করুন'}</span>
-                        </span>
-                      </div>
-
-                      <div className="w-full h-1.5 bg-emerald-100 rounded-full overflow-hidden">
-                        <div
-                          className="h-full bg-gradient-to-r from-emerald-600 to-teal-500 rounded-full transition-all duration-300"
-                          style={{ width: `${hasStarted ? pct : 3}%` }}
-                        />
-                      </div>
-                    </div>
-                  </div>
-                </div>
-              </button>
-            );
-          })}
         </div>
       </div>
 
@@ -277,7 +748,10 @@ export const NotesScreen: React.FC<NotesScreenProps> = ({
       {activePdfBook && (
         <PdfBookReaderModal
           book={activePdfBook}
-          onClose={() => setActivePdfBook(null)}
+          onClose={() => {
+            setActivePdfBook(null);
+            refreshDownloadedMeta();
+          }}
           onProgressUpdate={handlePdfProgressUpdate}
         />
       )}

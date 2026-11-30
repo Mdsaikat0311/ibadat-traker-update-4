@@ -20,21 +20,28 @@ import { LeaderboardUser, CommunityUserState } from '../types/ibadat';
 
 export type { CommunityUserState };
 
-// Configuration from environment or original application
+// Configuration from environment variables
 const firebaseConfig = {
-  apiKey: import.meta.env.VITE_FIREBASE_API_KEY || "AIzaSyCzQNwGR6NzTgxFEKzxyRmOVJfi83P4dcA",
-  authDomain: import.meta.env.VITE_FIREBASE_AUTH_DOMAIN || "ibadat-traker.firebaseapp.com",
-  databaseURL: import.meta.env.VITE_FIREBASE_DATABASE_URL || "https://ibadat-traker-default-rtdb.firebaseio.com",
-  projectId: import.meta.env.VITE_FIREBASE_PROJECT_ID || "ibadat-traker",
-  storageBucket: import.meta.env.VITE_FIREBASE_STORAGE_BUCKET || "ibadat-traker.firebasestorage.app",
-  messagingSenderId: import.meta.env.VITE_FIREBASE_MESSAGING_SENDER_ID || "288524999382",
-  appId: import.meta.env.VITE_FIREBASE_APP_ID || "1:288524999382:web:4ec05edfaeb691dda9c777",
-  measurementId: import.meta.env.VITE_FIREBASE_MEASUREMENT_ID || "G-HKC4BTQZPS"
+  apiKey: import.meta.env.VITE_FIREBASE_API_KEY || "",
+  authDomain: import.meta.env.VITE_FIREBASE_AUTH_DOMAIN || "",
+  databaseURL: import.meta.env.VITE_FIREBASE_DATABASE_URL || "",
+  projectId: import.meta.env.VITE_FIREBASE_PROJECT_ID || "",
+  storageBucket: import.meta.env.VITE_FIREBASE_STORAGE_BUCKET || "",
+  messagingSenderId: import.meta.env.VITE_FIREBASE_MESSAGING_SENDER_ID || "",
+  appId: import.meta.env.VITE_FIREBASE_APP_ID || "",
+  measurementId: import.meta.env.VITE_FIREBASE_MEASUREMENT_ID || ""
 };
 
-const app = !getApps().length ? initializeApp(firebaseConfig) : getApp();
-export const auth = getAuth(app);
-export const db = getDatabase(app);
+export const isFirebaseConfigured = Boolean(
+  firebaseConfig.apiKey && firebaseConfig.projectId && firebaseConfig.databaseURL
+);
+
+const app = isFirebaseConfigured
+  ? (!getApps().length ? initializeApp(firebaseConfig) : getApp())
+  : null;
+
+export const auth = (app ? getAuth(app) : { currentUser: null }) as unknown as ReturnType<typeof getAuth>;
+export const db = (app ? getDatabase(app) : null) as unknown as ReturnType<typeof getDatabase>;
 
 // Helper for formatted date key YYYY-MM-DD
 export function getDateKey(dateObj: Date): string {
@@ -99,6 +106,7 @@ const leaderboardCache = new Map<string, { timestamp: number; data: LeaderboardU
 const LEADERBOARD_CACHE_TTL = 30000; // 30 seconds cache
 
 export async function fetchAllUsersSnapshot(force = false): Promise<any> {
+  if (!isFirebaseConfigured || !db) return null;
   const now = Date.now();
   if (!force && cachedUsersSnapshot && (now - cachedUsersSnapshot.timestamp < CACHE_TTL_MS)) {
     return cachedUsersSnapshot.snapshot;
@@ -355,6 +363,7 @@ export async function syncStateToFirebase(
   stats: any,
   fullState: any
 ): Promise<void> {
+  if (!isFirebaseConfigured || !db) return;
   const user = auth.currentUser;
   if (!user) return;
 
@@ -391,6 +400,7 @@ export async function syncStateToFirebase(
  * Pull fullState and account history from Firebase on user login
  */
 export async function fetchUserCloudState(uid: string): Promise<any | null> {
+  if (!isFirebaseConfigured || !db) return null;
   try {
     const snapshot = await get(child(ref(db), `users/${uid}`));
     if (snapshot.exists()) {
@@ -422,6 +432,7 @@ export async function fetchUserCloudState(uid: string): Promise<any | null> {
  * Directly fetch user's account total lifetime points from pointsHistory
  */
 export async function fetchUserAccountLifetimePoints(uid?: string): Promise<number | null> {
+  if (!isFirebaseConfigured || !db) return null;
   const currentUid = uid || auth.currentUser?.uid;
   if (!currentUid) return null;
 
@@ -450,6 +461,7 @@ export async function fetchUserAccountLifetimePoints(uid?: string): Promise<numb
  * Fetch all pointsHistory for a user from Firebase Realtime Database
  */
 export async function fetchUserPointsHistory(uid?: string): Promise<Record<string, number> | null> {
+  if (!isFirebaseConfigured || !db) return null;
   const currentUid = uid || auth.currentUser?.uid;
   if (!currentUid) return null;
 
@@ -582,6 +594,9 @@ export async function fetchAllCommunityUsers(): Promise<CommunityUserState[]> {
 export function subscribeCommunityUsers(
   callback: (users: CommunityUserState[]) => void
 ): () => void {
+  if (!isFirebaseConfigured || !db) {
+    return () => {};
+  }
   try {
     const usersRef = ref(db, 'users');
     let throttleTimer: any = null;
@@ -618,11 +633,44 @@ export function subscribeCommunityUsers(
   }
 }
 
+const safeOnAuthStateChanged: typeof onAuthStateChanged = ((authInstance: any, nextOrObserver: any, error?: any, completed?: any) => {
+  if (!isFirebaseConfigured || !app) {
+    if (typeof nextOrObserver === 'function') {
+      nextOrObserver(null);
+    } else if (nextOrObserver && typeof nextOrObserver.next === 'function') {
+      nextOrObserver.next(null);
+    }
+    return () => {};
+  }
+  return onAuthStateChanged(authInstance, nextOrObserver, error, completed);
+}) as typeof onAuthStateChanged;
+
+const safeCreateUserWithEmailAndPassword: typeof createUserWithEmailAndPassword = ((authInstance: any, email: string, password: string) => {
+  if (!isFirebaseConfigured || !app) {
+    return Promise.reject(new Error('Firebase is not configured. Please set VITE_FIREBASE_* environment variables.'));
+  }
+  return createUserWithEmailAndPassword(authInstance, email, password);
+}) as typeof createUserWithEmailAndPassword;
+
+const safeSignInWithEmailAndPassword: typeof signInWithEmailAndPassword = ((authInstance: any, email: string, password: string) => {
+  if (!isFirebaseConfigured || !app) {
+    return Promise.reject(new Error('Firebase is not configured. Please set VITE_FIREBASE_* environment variables.'));
+  }
+  return signInWithEmailAndPassword(authInstance, email, password);
+}) as typeof signInWithEmailAndPassword;
+
+const safeSignOut: typeof signOut = ((authInstance: any) => {
+  if (!isFirebaseConfigured || !app) {
+    return Promise.resolve();
+  }
+  return signOut(authInstance);
+}) as typeof signOut;
+
 export {
-  createUserWithEmailAndPassword,
-  signInWithEmailAndPassword,
-  signOut,
+  safeCreateUserWithEmailAndPassword as createUserWithEmailAndPassword,
+  safeSignInWithEmailAndPassword as signInWithEmailAndPassword,
+  safeSignOut as signOut,
   updateProfile,
-  onAuthStateChanged
+  safeOnAuthStateChanged as onAuthStateChanged
 };
 export type { User };

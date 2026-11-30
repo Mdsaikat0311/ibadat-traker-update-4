@@ -20,6 +20,11 @@ import {
   toBnDigits,
   togglePdfPageBookmark
 } from '../../data/pdfBooksData';
+import {
+  downloadBookPdfToApp,
+  getDownloadedPdfData,
+  updateDownloadedPdfTotalPages
+} from '../../services/pdfStorageService';
 
 pdfjsLib.GlobalWorkerOptions.workerSrc = new URL(
   './pdfjs/pdf.worker.min.mjs',
@@ -205,10 +210,11 @@ export const PdfBookReaderModal: React.FC<PdfBookReaderModalProps> = ({
     return baseWidth * zoom;
   }, [containerWidth, zoom]);
 
-  // Load PDF document with full WASM + CMap + standardFontDataUrl support for JBIG2 scanned pages
+  // Load PDF document from IndexedDB offline cache first, or download & cache automatically
   useEffect(() => {
     let cancelled = false;
     let loadedDoc: pdfjsLib.PDFDocumentProxy | null = null;
+    let loadingTask: pdfjsLib.PDFDocumentLoadingTask | null = null;
 
     hasRestoredInitialScrollRef.current = false;
     setIsLoadingDoc(true);
@@ -216,37 +222,46 @@ export const PdfBookReaderModal: React.FC<PdfBookReaderModalProps> = ({
     setLoadProgressPct(0);
 
     const baseHref = window.location.href;
-    const resolvedPdfUrl = new URL(book.fileUrl, baseHref).toString();
     const wasmUrl = new URL('./pdfjs/wasm/', baseHref).toString();
     const cMapUrl = new URL('./pdfjs/cmaps/', baseHref).toString();
     const standardFontDataUrl = new URL('./pdfjs/standard_fonts/', baseHref).toString();
 
-    const loadingTask = pdfjsLib.getDocument({
-      url: resolvedPdfUrl,
-      wasmUrl,
-      cMapUrl,
-      cMapPacked: true,
-      standardFontDataUrl,
-      disableAutoFetch: false,
-      disableStream: false
-    });
+    const loadDocument = async () => {
+      try {
+        let pdfBuffer = await getDownloadedPdfData(book.id);
+        if (cancelled) return;
 
-    loadingTask.onProgress = (progressData: { loaded: number; total?: number }) => {
-      if (!cancelled && progressData.total && progressData.total > 0) {
-        const pct = Math.min(100, Math.round((progressData.loaded / progressData.total) * 100));
-        setLoadProgressPct(pct);
-      }
-    };
+        if (!pdfBuffer) {
+          pdfBuffer = await downloadBookPdfToApp(book, (pct) => {
+            if (!cancelled) {
+              setLoadProgressPct(pct);
+            }
+          });
+        } else {
+          setLoadProgressPct(100);
+        }
 
-    loadingTask.promise
-      .then(async (doc) => {
+        if (cancelled) return;
+
+        // Pass a copy of Uint8Array so worker transfer doesn't detach external buffer references
+        const dataCopy = new Uint8Array(pdfBuffer.slice(0));
+        loadingTask = pdfjsLib.getDocument({
+          data: dataCopy,
+          wasmUrl,
+          cMapUrl,
+          cMapPacked: true,
+          standardFontDataUrl,
+          disableAutoFetch: false,
+          disableStream: false
+        });
+
+        const doc = await loadingTask.promise;
         if (cancelled) {
           doc.cleanup().catch(() => {});
           return;
         }
         loadedDoc = doc;
 
-        // Measure typical page aspect ratio (page 2 or 1) so scroll slots match real height
         try {
           const samplePage = await doc.getPage(Math.min(2, doc.numPages));
           const vp = samplePage.getViewport({ scale: 1 });
@@ -260,29 +275,42 @@ export const PdfBookReaderModal: React.FC<PdfBookReaderModalProps> = ({
         const saved = getPdfReadingProgress(book.id, doc.numPages);
         const targetPage = Math.max(1, Math.min(doc.numPages, saved.page));
 
+        if (saved.totalPages !== doc.numPages) {
+          const synced = savePdfReadingPage(book.id, targetPage, doc.numPages);
+          onProgressUpdate?.(book.id, synced);
+          updateDownloadedPdfTotalPages(book.id, doc.numPages);
+        }
+
         setPdfDoc(doc);
         setTotalPages(doc.numPages);
         setCurrentPage(targetPage);
         setVisibleWindowCenter(targetPage);
         setPageInput(String(targetPage));
         setIsLoadingDoc(false);
-      })
-      .catch((err) => {
+      } catch (err: any) {
         if (!cancelled) {
           console.warn('PDF load error:', err);
-          setLoadError('পিডিএফ ফাইলটি লোড করা যায়নি। অনুগ্রহ করে পুনরায় চেষ্টা করুন।');
+          setLoadError(
+            err?.message ||
+              'পিডিএফ ফাইলটি লোড করা যায়নি। অনুগ্রহ করে পুনরায় চেষ্টা করুন।'
+          );
           setIsLoadingDoc(false);
         }
-      });
+      }
+    };
+
+    loadDocument();
 
     return () => {
       cancelled = true;
-      loadingTask.destroy().catch(() => {});
+      if (loadingTask) {
+        loadingTask.destroy().catch(() => {});
+      }
       if (loadedDoc) {
         loadedDoc.cleanup().catch(() => {});
       }
     };
-  }, [book.id, book.fileUrl]);
+  }, [book, onProgressUpdate]);
 
   // Persist current page to localStorage whenever user scrolls to a new page
   const persistPage = useCallback(

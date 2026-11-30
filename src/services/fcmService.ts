@@ -1,5 +1,5 @@
 import { ref, update, onValue } from 'firebase/database';
-import { db, auth } from './firebase';
+import { db, auth, isFirebaseConfigured } from './firebase';
 import { NotificationService } from './notificationService';
 
 // Typing declarations for various Cordova Push / Firebase Messaging plugins
@@ -84,6 +84,8 @@ class FCMServiceClass {
     try {
       localStorage.setItem('ibadat_fcm_token', token);
     } catch {}
+
+    if (!isFirebaseConfigured || !db) return;
 
     try {
       const updates: Record<string, any> = {};
@@ -210,7 +212,7 @@ class FCMServiceClass {
       try {
         const push = window.PushNotification.init({
           android: {
-            senderID: "288524999382",
+            senderID: import.meta.env.VITE_FIREBASE_MESSAGING_SENDER_ID || "",
             sound: true,
             vibrate: true,
             clearBadge: true,
@@ -292,13 +294,14 @@ class FCMServiceClass {
    * Initializes Web Push if supported
    */
   private async initWebPush(): Promise<void> {
-    if (typeof window === 'undefined') return;
+    if (typeof window === 'undefined' || !isFirebaseConfigured) return;
     try {
       const { isSupported, getMessaging, getToken, onMessage } = await import('firebase/messaging');
       const supported = await isSupported();
       if (!supported) return;
 
-      const { getApp } = await import('firebase/app');
+      const { getApps, getApp } = await import('firebase/app');
+      if (!getApps().length) return;
       const app = getApp();
       const messaging = getMessaging(app);
 
@@ -329,6 +332,7 @@ class FCMServiceClass {
    * This allows direct notification broadcast from Firebase Console / RTDB!
    */
   private initRealtimeDatabaseCloudMessages(): void {
+    if (!isFirebaseConfigured || !db) return;
     try {
       const messagesRef = ref(db, 'cloud_messages');
       const appStartTime = Date.now() - 3000;
