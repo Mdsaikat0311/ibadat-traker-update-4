@@ -23,7 +23,7 @@ export const TaskStatsRow: React.FC<TaskStatsRowProps> = ({ stats }) => {
     if (rank === 0) {
       return (
         <span
-          className="inline-flex items-center ml-0.5 px-1 py-0.5 rounded-full text-[8.5px] sm:text-[9.5px] font-extrabold border shadow-2xs leading-none shrink-0 bg-gray-100 text-gray-500 border-gray-300"
+          className="inline-flex items-center ml-0.5 px-1 py-0.5 rounded-full text-[8.5px] sm:text-[9.5px] font-medium border leading-none shrink-0 bg-gray-50/80 text-gray-400 border-gray-200/70 opacity-80"
           title={`${label}: #0 (কোনো পালন নেই)`}
         >
           #0
@@ -32,22 +32,22 @@ export const TaskStatsRow: React.FC<TaskStatsRowProps> = ({ stats }) => {
     }
 
     let icon = '';
-    let badgeStyle = 'bg-gray-100 text-gray-600 border-gray-200';
+    let badgeStyle = 'bg-gray-50/80 text-gray-400 border-gray-200/70 font-semibold opacity-80';
 
     if (rank === 1) {
       icon = '👑';
-      badgeStyle = 'bg-amber-100 text-amber-800 border-amber-300';
+      badgeStyle = 'bg-amber-100 text-amber-800 border-amber-300 font-extrabold shadow-2xs';
     } else if (rank === 2) {
       icon = '🥈';
-      badgeStyle = 'bg-slate-100 text-slate-700 border-slate-300';
+      badgeStyle = 'bg-slate-50/80 text-slate-500 border-slate-200/70 font-semibold opacity-85';
     } else if (rank === 3) {
       icon = '🥉';
-      badgeStyle = 'bg-orange-100 text-orange-800 border-orange-300';
+      badgeStyle = 'bg-orange-50/80 text-orange-600/90 border-orange-200/70 font-semibold opacity-85';
     }
 
     return (
       <span
-        className={`inline-flex items-center ml-0.5 px-1 py-0.5 rounded-full text-[8.5px] sm:text-[9.5px] font-extrabold border shadow-2xs leading-none shrink-0 ${badgeStyle}`}
+        className={`inline-flex items-center ml-0.5 px-1 py-0.5 rounded-full text-[8.5px] sm:text-[9.5px] border leading-none shrink-0 ${badgeStyle}`}
         title={`${label}: #${rank}`}
       >
         {icon}#{rank}
