@@ -37,8 +37,12 @@ import {
   formatBytesBn,
   getAllDownloadedPdfMetaMap,
   getCustomPdfBooks,
+  getExternalBookViewUrl,
+  getInAppPreviewUrl,
+  isCordovaOrLocalFileRuntime,
   removeCustomPdfBook
 } from '../services/pdfStorageService';
+import { useBackHandler } from '../services/backNavigationService';
 
 interface NotesScreenProps {
   duaNotes: DuaNote[];
@@ -62,7 +66,10 @@ export const NotesScreen: React.FC<NotesScreenProps> = ({
     [customPdfBooks]
   );
 
-  const [activePdfBook, setActivePdfBook] = useState<PdfBook | null>(null);
+  const [activePdfSession, setActivePdfSession] = useState<{
+    book: PdfBook;
+    mode: 'offline' | 'online_preview';
+  } | null>(null);
   const [downloadedMetaMap, setDownloadedMetaMap] = useState<Record<string, DownloadedPdfMeta>>({});
   const [downloadingMap, setDownloadingMap] = useState<
     Record<string, { pct: number; loadedBytes: number; totalBytes?: number }>
@@ -82,6 +89,22 @@ export const NotesScreen: React.FC<NotesScreenProps> = ({
   // Search and folder filter for the PDF books section
   const [bookSearchQuery, setBookSearchQuery] = useState('');
   const [selectedBookCategory, setSelectedBookCategory] = useState<string>('সব');
+
+  useBackHandler(() => {
+    if (noteToDelete) {
+      setNoteToDelete(null);
+      return true;
+    }
+    if (showAddDriveForm) {
+      setShowAddDriveForm(false);
+      return true;
+    }
+    if (selectedBookCategory !== 'সব') {
+      setSelectedBookCategory('সব');
+      return true;
+    }
+    return false;
+  }, true);
 
   const bookCategories = React.useMemo(() => {
     const folders = PDF_FOLDER_ORDER.filter((folder) =>
@@ -167,13 +190,21 @@ export const NotesScreen: React.FC<NotesScreenProps> = ({
     async (book: PdfBook) => {
       if (downloadingMap[book.id]) return;
 
-      // If already downloaded inside app, open PDF preview immediately
+      // If already downloaded inside app, open offline PDF reader immediately
       if (downloadedMetaMap[book.id]) {
-        setActivePdfBook(book);
+        setActivePdfSession({ book, mode: 'offline' });
         return;
       }
 
-      // Otherwise download into app storage first, then open preview automatically
+      if (typeof navigator !== 'undefined' && navigator.onLine === false) {
+        setDownloadErrorMap((prev) => ({
+          ...prev,
+          [book.id]: 'ইন্টারনেট সংযোগ বন্ধ রয়েছে। ইন্টারনেট চালু করে আবার চেষ্টা করুন।'
+        }));
+        return;
+      }
+
+      // Otherwise try downloading into app storage first, then open preview automatically
       setDownloadErrorMap((prev) => {
         const copy = { ...prev };
         delete copy[book.id];
@@ -199,18 +230,30 @@ export const NotesScreen: React.FC<NotesScreenProps> = ({
           return copy;
         });
 
-        // Open preview reader immediately after download completes
-        setActivePdfBook(book);
+        // Open offline PDF.js reader immediately after download completes
+        setActivePdfSession({ book, mode: 'offline' });
       } catch (err: any) {
         setDownloadingMap((prev) => {
           const copy = { ...prev };
           delete copy[book.id];
           return copy;
         });
+
+        const msg = String(err?.message || '');
+        const isHardInvalidOrMissing = /ফোল্ডারের লিংক|HTTP 404/i.test(msg);
+        const previewUrl = getInAppPreviewUrl(book);
+
+        // In Cordova/WebView where Sec-Fetch-Site: cross-site blocks Google Drive CORS binary fetch,
+        // seamlessly open the book inside our in-app Google Drive PDF Reader instead of blocking with an error
+        if (!isHardInvalidOrMissing && previewUrl && isCordovaOrLocalFileRuntime()) {
+          setActivePdfSession({ book, mode: 'online_preview' });
+          return;
+        }
+
         setDownloadErrorMap((prev) => ({
           ...prev,
           [book.id]:
-            err?.message ||
+            msg ||
             'বইটি ডাউনলোড করা যায়নি। অনুগ্রহ করে পাবলিক গুগল ড্রাইভ লিংক যাচাই করুন।'
         }));
       }
@@ -653,18 +696,42 @@ export const NotesScreen: React.FC<NotesScreenProps> = ({
 
                   {/* Show download errors only if any book in this folder failed */}
                   {folderErrors.length > 0 && (
-                    <div className="space-y-1 pt-1">
-                      {folderErrors.map(({ book, err }) => (
-                        <p
-                          key={book.id}
-                          className="text-[10.5px] text-red-600 font-medium flex items-start gap-1 bg-red-50 border border-red-100 rounded-lg px-2 py-1"
-                        >
-                          <AlertCircle className="w-3.5 h-3.5 shrink-0 mt-0.5" />
-                          <span>
-                            <strong>{book.title}:</strong> {err}
-                          </span>
-                        </p>
-                      ))}
+                    <div className="space-y-1.5 pt-1">
+                      {folderErrors.map(({ book, err }) => {
+                        const externalUrl = getExternalBookViewUrl(book);
+                        return (
+                          <div
+                            key={book.id}
+                            className="text-[10.5px] text-red-700 font-medium bg-red-50 border border-red-200 rounded-xl px-2.5 py-2 space-y-1.5"
+                          >
+                            <div className="flex items-start gap-1.5">
+                              <AlertCircle className="w-3.5 h-3.5 shrink-0 mt-0.5 text-red-600" />
+                              <span className="leading-relaxed">
+                                <strong>{book.title}:</strong> {err}
+                              </span>
+                            </div>
+                            <div className="flex flex-wrap items-center gap-2 pl-5">
+                              <button
+                                type="button"
+                                onClick={() => handleOpenOrDownloadBook(book)}
+                                className="px-2.5 py-1 rounded-md bg-white border border-red-200 text-red-700 hover:bg-red-100 text-[10px] font-bold transition cursor-pointer"
+                              >
+                                আবার চেষ্টা করুন
+                              </button>
+                              {externalUrl && (
+                                <a
+                                  href={externalUrl}
+                                  target="_blank"
+                                  rel="noopener noreferrer"
+                                  className="px-2.5 py-1 rounded-md bg-emerald-600 hover:bg-emerald-700 text-white text-[10px] font-bold transition"
+                                >
+                                  ব্রাউজারে খুলুন
+                                </a>
+                              )}
+                            </div>
+                          </div>
+                        );
+                      })}
                     </div>
                   )}
                 </div>
@@ -745,14 +812,16 @@ export const NotesScreen: React.FC<NotesScreenProps> = ({
       )}
 
       {/* Top-Tabbed Interactive PDF Reader */}
-      {activePdfBook && (
+      {activePdfSession && (
         <PdfBookReaderModal
-          book={activePdfBook}
+          book={activePdfSession.book}
+          initialMode={activePdfSession.mode}
           onClose={() => {
-            setActivePdfBook(null);
+            setActivePdfSession(null);
             refreshDownloadedMeta();
           }}
           onProgressUpdate={handlePdfProgressUpdate}
+          onOfflineSaved={refreshDownloadedMeta}
         />
       )}
     </div>

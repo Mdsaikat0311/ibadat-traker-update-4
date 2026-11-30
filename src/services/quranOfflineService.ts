@@ -112,26 +112,257 @@ export async function getDownloadedSurahNumbers(): Promise<number[]> {
   return Array.from(set).sort((a, b) => a - b);
 }
 
-export async function getOfflineAudioUrl(surahNumber: number, ayahNumber: number): Promise<string | null> {
+const memoryAudioCache = new Map<string, { data: ArrayBuffer; mimeType: string }>();
+
+function hasCordovaNativeHttp(): boolean {
+  return typeof window !== 'undefined' && Boolean((window as any).cordova?.plugin?.http?.sendRequest);
+}
+
+function isLikelyTextOrErrorBuffer(buffer: ArrayBuffer): boolean {
+  if (!buffer || buffer.byteLength < 512) return true;
+  const sample = new TextDecoder('utf-8', { fatal: false })
+    .decode(new Uint8Array(buffer, 0, Math.min(buffer.byteLength, 256)))
+    .trimStart()
+    .toLowerCase();
+  return (
+    sample.startsWith('<!doctype') ||
+    sample.startsWith('<html') ||
+    sample.startsWith('<head') ||
+    sample.startsWith('<body') ||
+    sample.startsWith('<?xml') ||
+    sample.startsWith('{')
+  );
+}
+
+function cordovaNativeHttpGetAudioBuffer(url: string): Promise<ArrayBuffer> {
+  return new Promise((resolve, reject) => {
+    const httpPlugin = (window as any).cordova?.plugin?.http;
+    if (!httpPlugin?.sendRequest) {
+      reject(new Error('Cordova HTTP plugin unavailable'));
+      return;
+    }
+    httpPlugin.sendRequest(
+      url,
+      {
+        method: 'get',
+        responseType: 'arraybuffer',
+        timeout: 25,
+        followRedirect: true,
+        headers: {
+          Accept: 'audio/mpeg,audio/*,*/*'
+        }
+      },
+      (response: any) => {
+        if (response?.status && (response.status < 200 || response.status >= 300)) {
+          reject(new Error(`HTTP ${response.status}`));
+          return;
+        }
+        let buf: ArrayBuffer | null = null;
+        if (response?.data instanceof ArrayBuffer) {
+          buf = response.data;
+        } else if (response?.data?.buffer) {
+          const view = response.data as ArrayBufferView;
+          buf = new Uint8Array(view.buffer, view.byteOffset, view.byteLength).slice().buffer;
+        }
+        if (buf && !isLikelyTextOrErrorBuffer(buf)) {
+          resolve(buf);
+        } else {
+          reject(new Error('Invalid native HTTP audio payload'));
+        }
+      },
+      (err: any) => {
+        reject(new Error(`HTTP ${err?.status || 0}: ${err?.error || 'Native HTTP failed'}`));
+      }
+    );
+  });
+}
+
+function xhrGetAudioBuffer(url: string, signal?: AbortSignal): Promise<ArrayBuffer> {
+  return new Promise((resolve, reject) => {
+    if (signal?.aborted) {
+      reject(new DOMException('Aborted', 'AbortError'));
+      return;
+    }
+    const xhr = new XMLHttpRequest();
+    xhr.open('GET', url, true);
+    xhr.responseType = 'arraybuffer';
+    xhr.withCredentials = false;
+    xhr.timeout = 25000;
+
+    const onAbort = () => {
+      try {
+        xhr.abort();
+      } catch {}
+      reject(new DOMException('Aborted', 'AbortError'));
+    };
+    signal?.addEventListener('abort', onAbort, { once: true });
+
+    xhr.onload = () => {
+      signal?.removeEventListener('abort', onAbort);
+      if (xhr.status >= 200 && xhr.status < 300 && xhr.response instanceof ArrayBuffer) {
+        if (!isLikelyTextOrErrorBuffer(xhr.response)) {
+          resolve(xhr.response);
+        } else {
+          reject(new Error('Invalid XHR audio payload'));
+        }
+      } else {
+        reject(new Error(`HTTP ${xhr.status || 0}`));
+      }
+    };
+
+    xhr.onerror = () => {
+      signal?.removeEventListener('abort', onAbort);
+      reject(new Error('XHR network error'));
+    };
+
+    xhr.ontimeout = () => {
+      signal?.removeEventListener('abort', onAbort);
+      reject(new Error('XHR timeout'));
+    };
+
+    xhr.send();
+  });
+}
+
+export function buildAyahAudioCandidateUrls(surahNumber: number, ayah: Ayah): string[] {
+  const paddedSurah = String(surahNumber).padStart(3, '0');
+  const paddedAyah = String(ayah.numberInSurah).padStart(3, '0');
+  const verseCode = `${paddedSurah}${paddedAyah}`;
+
+  const candidates = [
+    `https://verses.quran.com/Alafasy/mp3/${verseCode}.mp3`,
+    `https://everyayah.com/data/Alafasy_128kbps/${verseCode}.mp3`,
+    ayah.audioUrl || '',
+    ayah.numberInQuran
+      ? `https://cdn.islamic.network/quran/audio/128/ar.alafasy/${ayah.numberInQuran}.mp3`
+      : ''
+  ];
+
+  const seen = new Set<string>();
+  return candidates.filter((u) => {
+    const trimmed = u.trim();
+    if (!trimmed || seen.has(trimmed)) return false;
+    seen.add(trimmed);
+    return true;
+  });
+}
+
+async function downloadSingleAudioBuffer(
+  surahNumber: number,
+  ayah: Ayah,
+  signal?: AbortSignal
+): Promise<ArrayBuffer> {
+  const urls = buildAyahAudioCandidateUrls(surahNumber, ayah);
+  if (urls.length === 0) {
+    throw new Error('No audio URL available');
+  }
+
+  let lastError: unknown = new Error('Audio download failed');
+  const useNativeHttp = hasCordovaNativeHttp();
+
+  // Up to 2 passes across mirrors for mobile network resilience
+  for (let attempt = 0; attempt < 2; attempt++) {
+    if (signal?.aborted) {
+      throw new DOMException('Aborted', 'AbortError');
+    }
+
+    for (const url of urls) {
+      if (signal?.aborted) {
+        throw new DOMException('Aborted', 'AbortError');
+      }
+
+      // 1. Native Cordova HTTP plugin (bypasses WebView CORS on all CDNs)
+      if (useNativeHttp) {
+        try {
+          return await cordovaNativeHttpGetAudioBuffer(url);
+        } catch (err) {
+          lastError = err;
+        }
+      }
+
+      // 2. Standard fetch (works cleanly with verses.quran.com & everyayah.com CORS *)
+      try {
+        const resp = await fetch(url, {
+          signal,
+          mode: 'cors',
+          credentials: 'omit'
+        });
+        if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
+        const buf = await resp.arrayBuffer();
+        if (isLikelyTextOrErrorBuffer(buf)) {
+          throw new Error('Invalid audio payload');
+        }
+        return buf;
+      } catch (err) {
+        if ((err as Error)?.name === 'AbortError') throw err;
+        lastError = err;
+      }
+
+      // 3. XHR fallback for older Android WebViews
+      try {
+        return await xhrGetAudioBuffer(url, signal);
+      } catch (err) {
+        if ((err as Error)?.name === 'AbortError') throw err;
+        lastError = err;
+      }
+    }
+
+    if (attempt === 0 && !signal?.aborted) {
+      await new Promise((r) => setTimeout(r, 350));
+    }
+  }
+
+  throw lastError instanceof Error ? lastError : new Error('Audio download failed');
+}
+
+async function readOfflineAudioRecord(
+  surahNumber: number,
+  ayahNumber: number
+): Promise<{ blob: Blob; buffer?: ArrayBuffer } | null> {
+  const audioKey = `${surahNumber}_${ayahNumber}`;
+  const mem = memoryAudioCache.get(audioKey);
+  if (mem && mem.data.byteLength > 0) {
+    return {
+      blob: new Blob([mem.data], { type: mem.mimeType || 'audio/mpeg' }),
+      buffer: mem.data
+    };
+  }
+
   try {
     const db = await openDB();
-    const audioKey = `${surahNumber}_${ayahNumber}`;
-    const blob = await new Promise<Blob | null>((resolve) => {
+    return await new Promise<{ blob: Blob; buffer?: ArrayBuffer } | null>((resolve) => {
       const tx = db.transaction(STORE_AUDIO, 'readonly');
       const store = tx.objectStore(STORE_AUDIO);
       const req = store.get(audioKey);
       req.onsuccess = () => {
         const res = req.result;
-        if (res && res.blob instanceof Blob) {
-          resolve(res.blob);
+        if (!res) {
+          resolve(null);
+          return;
+        }
+        if (res.data instanceof ArrayBuffer && res.data.byteLength > 0) {
+          resolve({
+            blob: new Blob([res.data], { type: res.mimeType || 'audio/mpeg' }),
+            buffer: res.data
+          });
+        } else if (res.blob instanceof Blob && res.blob.size > 0) {
+          resolve({ blob: res.blob });
         } else {
           resolve(null);
         }
       };
       req.onerror = () => resolve(null);
     });
-    if (blob) {
-      return URL.createObjectURL(blob);
+  } catch {
+    return null;
+  }
+}
+
+export async function getOfflineAudioUrl(surahNumber: number, ayahNumber: number): Promise<string | null> {
+  try {
+    const record = await readOfflineAudioRecord(surahNumber, ayahNumber);
+    if (record?.blob) {
+      return URL.createObjectURL(record.blob);
     }
     return null;
   } catch {
@@ -139,24 +370,54 @@ export async function getOfflineAudioUrl(surahNumber: number, ayahNumber: number
   }
 }
 
-export async function saveOfflineAyahAudio(surahNumber: number, ayahNumber: number, blob: Blob): Promise<void> {
+export async function getOfflineAudioDataUrl(surahNumber: number, ayahNumber: number): Promise<string | null> {
   try {
-    const db = await openDB();
-    const audioKey = `${surahNumber}_${ayahNumber}`;
-    await new Promise<void>((resolve, reject) => {
-      const tx = db.transaction(STORE_AUDIO, 'readwrite');
-      const store = tx.objectStore(STORE_AUDIO);
-      store.put({
-        audioKey,
-        surahNumber,
-        ayahNumber,
-        blob,
-        downloadedAt: Date.now()
-      });
-      tx.oncomplete = () => resolve();
-      tx.onerror = () => reject(tx.error);
+    const record = await readOfflineAudioRecord(surahNumber, ayahNumber);
+    if (!record?.blob) return null;
+    return await new Promise<string | null>((resolve) => {
+      const reader = new FileReader();
+      reader.onloadend = () => {
+        resolve(typeof reader.result === 'string' ? reader.result : null);
+      };
+      reader.onerror = () => resolve(null);
+      reader.readAsDataURL(record.blob);
     });
-  } catch {}
+  } catch {
+    return null;
+  }
+}
+
+export async function saveOfflineAyahAudio(
+  surahNumber: number,
+  ayahNumber: number,
+  payload: ArrayBuffer | Blob,
+  mimeType = 'audio/mpeg'
+): Promise<void> {
+  const audioKey = `${surahNumber}_${ayahNumber}`;
+  const data = payload instanceof ArrayBuffer ? payload : await payload.arrayBuffer();
+  if (!data || data.byteLength < 512) {
+    throw new Error('Empty or invalid audio data');
+  }
+
+  memoryAudioCache.set(audioKey, { data, mimeType });
+
+  const db = await openDB();
+  await new Promise<void>((resolve, reject) => {
+    const tx = db.transaction(STORE_AUDIO, 'readwrite');
+    const store = tx.objectStore(STORE_AUDIO);
+    store.put({
+      audioKey,
+      surahNumber,
+      ayahNumber,
+      data,
+      mimeType,
+      sizeBytes: data.byteLength,
+      downloadedAt: Date.now()
+    });
+    tx.oncomplete = () => resolve();
+    tx.onerror = () => reject(tx.error || new Error('IndexedDB write failed'));
+    tx.onabort = () => reject(tx.error || new Error('IndexedDB transaction aborted'));
+  });
 }
 
 export async function markSurahAudioDownloaded(surahNumber: number, totalAyahs: number): Promise<void> {
@@ -204,7 +465,7 @@ export async function downloadSurahAudioOffline(
   let done = 0;
   let failed = 0;
 
-  // Check which ayahs are already stored
+  // Check which ayahs are already stored cleanly
   const db = await openDB().catch(() => null);
   const existingKeys = new Set<string>();
   if (db) {
@@ -212,9 +473,16 @@ export async function downloadSurahAudioOffline(
       await new Promise<void>((resolve) => {
         const tx = db.transaction(STORE_AUDIO, 'readonly');
         const idx = tx.objectStore(STORE_AUDIO).index('surahNumber');
-        const req = idx.getAllKeys(surahNumber);
+        const req = idx.getAll(surahNumber);
         req.onsuccess = () => {
-          (req.result || []).forEach((k) => existingKeys.add(String(k)));
+          (req.result || []).forEach((item: any) => {
+            const hasValidBytes =
+              (item?.data instanceof ArrayBuffer && item.data.byteLength >= 512) ||
+              (item?.blob instanceof Blob && item.blob.size >= 512);
+            if (item?.audioKey && hasValidBytes) {
+              existingKeys.add(String(item.audioKey));
+            }
+          });
           resolve();
         };
         req.onerror = () => resolve();
@@ -222,8 +490,8 @@ export async function downloadSurahAudioOffline(
     } catch {}
   }
 
-  // Batch fetch 4 ayahs at a time
-  const CONCURRENCY = 4;
+  // Batch fetch 3 ayahs at a time (stable for mobile 4G + Cordova native bridge)
+  const CONCURRENCY = 3;
   for (let i = 0; i < ayahs.length; i += CONCURRENCY) {
     if (signal?.aborted) return false;
     const chunk = ayahs.slice(i, i + CONCURRENCY);
@@ -236,23 +504,14 @@ export async function downloadSurahAudioOffline(
           onProgress?.(done, total);
           return;
         }
-        const audioSrc =
-          ayah.audioUrl ||
-          (ayah.numberInQuran
-            ? `https://cdn.islamic.network/quran/audio/128/ar.alafasy/${ayah.numberInQuran}.mp3`
-            : '');
-        if (!audioSrc) {
-          failed++;
-          return;
-        }
         try {
-          const resp = await fetch(audioSrc, { signal });
-          if (!resp.ok) throw new Error('Audio fetch failed');
-          const blob = await resp.blob();
-          await saveOfflineAyahAudio(surahNumber, ayah.numberInSurah, blob);
+          const buffer = await downloadSingleAudioBuffer(surahNumber, ayah, signal);
+          if (signal?.aborted) return;
+          await saveOfflineAyahAudio(surahNumber, ayah.numberInSurah, buffer, 'audio/mpeg');
           done++;
           onProgress?.(done, total);
-        } catch {
+        } catch (err) {
+          if ((err as Error)?.name === 'AbortError') return;
           failed++;
         }
       })
@@ -268,6 +527,12 @@ export async function downloadSurahAudioOffline(
 }
 
 export async function deleteOfflineSurah(surahNumber: number): Promise<void> {
+  const prefix = `${surahNumber}_`;
+  for (const key of memoryAudioCache.keys()) {
+    if (key.startsWith(prefix)) {
+      memoryAudioCache.delete(key);
+    }
+  }
   try {
     localStorage.removeItem(`ibadat_quran_surah_v5_${surahNumber}`);
   } catch {}
@@ -294,6 +559,7 @@ export async function deleteOfflineSurah(surahNumber: number): Promise<void> {
 }
 
 export async function clearAllOfflineQuranData(): Promise<void> {
+  memoryAudioCache.clear();
   if (typeof window !== 'undefined' && window.localStorage) {
     for (let s = 1; s <= 114; s++) {
       try {

@@ -48,15 +48,20 @@ function isSafeExternalUrl(rawUrl: string): boolean {
   }
 }
 
-async function fetchGoogleDriveFile(fileId: string): Promise<Response> {
+async function fetchGoogleDriveFile(fileId: string, resourceKey?: string): Promise<Response> {
   const headers: Record<string, string> = {
     'User-Agent': 'Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36',
     'Accept': 'application/pdf,application/octet-stream,*/*'
   };
 
   // Primary direct usercontent endpoint (handles most public files immediately)
-  const directUrl = `https://drive.usercontent.google.com/download?id=${encodeURIComponent(fileId)}&export=download&confirm=t`;
-  let response = await fetch(directUrl, {
+  const direct = new URL('https://drive.usercontent.google.com/download');
+  direct.searchParams.set('id', fileId);
+  direct.searchParams.set('export', 'download');
+  direct.searchParams.set('confirm', 't');
+  if (resourceKey) direct.searchParams.set('resourcekey', resourceKey);
+
+  let response = await fetch(direct.toString(), {
     method: 'GET',
     headers,
     redirect: 'follow'
@@ -71,25 +76,37 @@ async function fetchGoogleDriveFile(fileId: string): Promise<Response> {
   const html = await response.text();
   const cookies = response.headers.get('set-cookie');
 
-  const actionMatch = html.match(/action="([^"]+)"/i);
-  const confirmMatch =
-    html.match(/name="confirm"\s+value="([^"]+)"/i) ||
-    html.match(/confirm=([0-9A-Za-z_+-]+)/i);
-  const uuidMatch =
-    html.match(/name="uuid"\s+value="([^"]+)"/i) ||
-    html.match(/uuid=([0-9A-Za-z_+-]+)/i);
-  const atMatch = html.match(/name="at"\s+value="([^"]+)"/i);
+  const decodeEntities = (s: string) =>
+    s.replace(/&amp;/g, '&').replace(/&quot;/g, '"').replace(/&#39;/g, "'");
+  const formMatch = html.match(/<form\b[^>]*\baction=(["'])([^"']+)\1[^>]*>([\s\S]*?)<\/form>/i);
+  const actionRaw = formMatch?.[2] || html.match(/\baction=(["'])([^"']+)\1/i)?.[2] || '';
+  const formBody = formMatch?.[3] || html;
 
-  if (confirmMatch || uuidMatch) {
-    const baseAction = actionMatch?.[1]?.startsWith('http')
-      ? actionMatch[1]
+  const params = new URLSearchParams();
+  const inputRegex = /<input\b([^>]+)>/gi;
+  let m: RegExpExecArray | null;
+  while ((m = inputRegex.exec(formBody)) !== null) {
+    const attrs = m[1];
+    const nameMatch = attrs.match(/\bname=(["'])([^"']+)\1/i);
+    const valMatch = attrs.match(/\bvalue=(["'])([^"']*)\1/i);
+    if (nameMatch?.[2] && valMatch) {
+      params.set(decodeEntities(nameMatch[2]), decodeEntities(valMatch[2]));
+    }
+  }
+
+  if (params.has('confirm') || params.has('uuid')) {
+    const decodedAction = decodeEntities(actionRaw);
+    const baseAction = decodedAction.startsWith('http')
+      ? decodedAction
       : 'https://drive.usercontent.google.com/download';
     const confirmUrl = new URL(baseAction);
-    confirmUrl.searchParams.set('id', fileId);
-    confirmUrl.searchParams.set('export', 'download');
-    confirmUrl.searchParams.set('confirm', confirmMatch?.[1] || 't');
-    if (uuidMatch?.[1]) confirmUrl.searchParams.set('uuid', uuidMatch[1]);
-    if (atMatch?.[1]) confirmUrl.searchParams.set('at', atMatch[1]);
+    params.forEach((v, k) => confirmUrl.searchParams.set(k, v));
+    if (!confirmUrl.searchParams.has('id')) confirmUrl.searchParams.set('id', fileId);
+    if (!confirmUrl.searchParams.has('export')) confirmUrl.searchParams.set('export', 'download');
+    if (!confirmUrl.searchParams.has('confirm')) confirmUrl.searchParams.set('confirm', 't');
+    if (resourceKey && !confirmUrl.searchParams.has('resourcekey')) {
+      confirmUrl.searchParams.set('resourcekey', resourceKey);
+    }
 
     const retryHeaders: Record<string, string> = { ...headers };
     if (cookies) {
@@ -108,8 +125,13 @@ async function fetchGoogleDriveFile(fileId: string): Promise<Response> {
   }
 
   // Fallback to classic uc?export=download endpoint
-  const fallbackUrl = `https://drive.google.com/uc?export=download&confirm=t&id=${encodeURIComponent(fileId)}`;
-  return fetch(fallbackUrl, {
+  const fallbackUrl = new URL('https://drive.google.com/uc');
+  fallbackUrl.searchParams.set('export', 'download');
+  fallbackUrl.searchParams.set('confirm', 't');
+  fallbackUrl.searchParams.set('id', fileId);
+  if (resourceKey) fallbackUrl.searchParams.set('resourcekey', resourceKey);
+
+  return fetch(fallbackUrl.toString(), {
     method: 'GET',
     headers,
     redirect: 'follow'
@@ -123,12 +145,13 @@ async function startServer() {
     try {
       const idParam = typeof req.query.id === 'string' ? req.query.id : '';
       const urlParam = typeof req.query.url === 'string' ? req.query.url : '';
+      const resourceKeyParam = typeof req.query.resourcekey === 'string' ? req.query.resourcekey : undefined;
 
       const driveId = extractDriveId(idParam || urlParam);
       let upstream: Response;
 
       if (driveId) {
-        upstream = await fetchGoogleDriveFile(driveId);
+        upstream = await fetchGoogleDriveFile(driveId, resourceKeyParam);
       } else if (urlParam && isSafeExternalUrl(urlParam)) {
         upstream = await fetch(urlParam, {
           method: 'GET',

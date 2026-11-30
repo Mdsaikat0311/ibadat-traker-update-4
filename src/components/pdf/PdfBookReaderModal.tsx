@@ -4,6 +4,8 @@ import {
   ArrowLeft,
   Bookmark,
   BookOpen,
+  Download,
+  FolderUp,
   List,
   Loader2,
   RotateCcw,
@@ -22,9 +24,13 @@ import {
 } from '../../data/pdfBooksData';
 import {
   downloadBookPdfToApp,
+  getDirectNavigatorDownloadUrl,
   getDownloadedPdfData,
+  getInAppPreviewUrl,
+  importLocalPdfFileForBook,
   updateDownloadedPdfTotalPages
 } from '../../services/pdfStorageService';
+import { useBackHandler } from '../../services/backNavigationService';
 
 pdfjsLib.GlobalWorkerOptions.workerSrc = new URL(
   './pdfjs/pdf.worker.min.mjs',
@@ -33,8 +39,10 @@ pdfjsLib.GlobalWorkerOptions.workerSrc = new URL(
 
 interface PdfBookReaderModalProps {
   book: PdfBook;
+  initialMode?: 'offline' | 'online_preview';
   onClose: () => void;
   onProgressUpdate?: (bookId: string, progress: PdfReadingProgress) => void;
+  onOfflineSaved?: () => void;
 }
 
 interface PdfPageCanvasProps {
@@ -155,8 +163,10 @@ const PdfPageCanvas: React.FC<PdfPageCanvasProps> = React.memo(
 
 export const PdfBookReaderModal: React.FC<PdfBookReaderModalProps> = ({
   book,
+  initialMode = 'offline',
   onClose,
-  onProgressUpdate
+  onProgressUpdate,
+  onOfflineSaved
 }) => {
   const initialProgress = useMemo(
     () => getPdfReadingProgress(book.id, book.totalPages),
@@ -172,14 +182,28 @@ export const PdfBookReaderModal: React.FC<PdfBookReaderModalProps> = ({
   const [pageInput, setPageInput] = useState<string>(String(initialProgress.page));
 
   const [pdfDoc, setPdfDoc] = useState<pdfjsLib.PDFDocumentProxy | null>(null);
-  const [isLoadingDoc, setIsLoadingDoc] = useState<boolean>(true);
+  const [isLoadingDoc, setIsLoadingDoc] = useState<boolean>(initialMode !== 'online_preview');
   const [loadProgressPct, setLoadProgressPct] = useState<number>(0);
   const [loadError, setLoadError] = useState<string | null>(null);
+  const [onlinePreviewUrl, setOnlinePreviewUrl] = useState<string | null>(() =>
+    initialMode === 'online_preview' ? getInAppPreviewUrl(book) : null
+  );
+  const [importError, setImportError] = useState<string | null>(null);
   const [defaultAspectRatio, setDefaultAspectRatio] = useState<number>(559.2 / 375.84);
 
   const [showTocSheet, setShowTocSheet] = useState<boolean>(false);
   const [tocTab, setTocTab] = useState<'chapters' | 'bookmarks'>('chapters');
   const [savedToast, setSavedToast] = useState<boolean>(false);
+  const [offlineRefreshNonce, setOfflineRefreshNonce] = useState<number>(0);
+
+  useBackHandler(() => {
+    if (showTocSheet) {
+      setShowTocSheet(false);
+      return true;
+    }
+    onClose();
+    return true;
+  }, true);
 
   const scrollContainerRef = useRef<HTMLDivElement | null>(null);
   const pageContainerRefs = useRef<Record<number, HTMLDivElement | null>>({});
@@ -210,8 +234,13 @@ export const PdfBookReaderModal: React.FC<PdfBookReaderModalProps> = ({
     return baseWidth * zoom;
   }, [containerWidth, zoom]);
 
-  // Load PDF document from IndexedDB offline cache first, or download & cache automatically
+  // Load PDF document from IndexedDB offline cache first, or download / fall back to in-app preview
   useEffect(() => {
+    if (onlinePreviewUrl) {
+      setIsLoadingDoc(false);
+      return;
+    }
+
     let cancelled = false;
     let loadedDoc: pdfjsLib.PDFDocumentProxy | null = null;
     let loadingTask: pdfjsLib.PDFDocumentLoadingTask | null = null;
@@ -290,6 +319,12 @@ export const PdfBookReaderModal: React.FC<PdfBookReaderModalProps> = ({
       } catch (err: any) {
         if (!cancelled) {
           console.warn('PDF load error:', err);
+          const fallbackPreview = getInAppPreviewUrl(book);
+          if (fallbackPreview && navigator.onLine !== false) {
+            setOnlinePreviewUrl(fallbackPreview);
+            setIsLoadingDoc(false);
+            return;
+          }
           setLoadError(
             err?.message ||
               'পিডিএফ ফাইলটি লোড করা যায়নি। অনুগ্রহ করে পুনরায় চেষ্টা করুন।'
@@ -310,7 +345,7 @@ export const PdfBookReaderModal: React.FC<PdfBookReaderModalProps> = ({
         loadedDoc.cleanup().catch(() => {});
       }
     };
-  }, [book, onProgressUpdate]);
+  }, [book, onProgressUpdate, onlinePreviewUrl, offlineRefreshNonce]);
 
   // Persist current page to localStorage whenever user scrolls to a new page
   const persistPage = useCallback(
@@ -456,6 +491,23 @@ export const PdfBookReaderModal: React.FC<PdfBookReaderModalProps> = ({
 
   const isCurrentBookmarked = bookmarks.includes(currentPage);
 
+  const directDownloadUrl = useMemo(() => getDirectNavigatorDownloadUrl(book), [book]);
+
+  const handleLocalPdfImport = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    e.target.value = '';
+    if (!file) return;
+    setImportError(null);
+    try {
+      await importLocalPdfFileForBook(book, file);
+      onOfflineSaved?.();
+      setOnlinePreviewUrl(null);
+      setOfflineRefreshNonce((n) => n + 1);
+    } catch (err: any) {
+      setImportError(err?.message || 'পিডিএফ ফাইল ইমপোর্ট করা যায়নি।');
+    }
+  };
+
   return (
     <div
       className="fixed inset-0 z-50 flex flex-col bg-[#1b1f23]"
@@ -483,7 +535,9 @@ export const PdfBookReaderModal: React.FC<PdfBookReaderModalProps> = ({
                 {book.title}
               </p>
               <p className="text-[10px] text-[#8bc2a4] truncate leading-tight mt-0.5">
-                পৃষ্ঠা {toBnDigits(currentPage)} / {toBnDigits(totalPages)}
+                {onlinePreviewUrl
+                  ? 'অনলাইন পিডিএফ রিডার'
+                  : `পৃষ্ঠা ${toBnDigits(currentPage)} / ${toBnDigits(totalPages)}`}
               </p>
             </div>
             <button
@@ -503,161 +557,236 @@ export const PdfBookReaderModal: React.FC<PdfBookReaderModalProps> = ({
               savedToast ? 'text-[#4ade80] opacity-100' : 'text-[#739080] opacity-85'
             }`}
           >
-            {savedToast ? 'সংরক্ষিত ✓' : 'অটো সেভ'}
+            {onlinePreviewUrl ? 'লাইভ রিডার' : savedToast ? 'সংরক্ষিত ✓' : 'অটো সেভ'}
           </span>
         </div>
       </div>
 
-      {/* 2. Compact PDF Toolbar (TOC, Page Jump, Zoom, Bookmark) */}
-      <div className="bg-[#16241d] border-b border-[#23382d] px-2.5 py-2 flex flex-wrap items-center justify-between gap-2 shrink-0">
-        <div className="flex items-center gap-1.5">
-          <button
-            type="button"
-            onClick={() => {
-              setTocTab('chapters');
-              setShowTocSheet(true);
-            }}
-            className="px-2.5 py-1.5 rounded-lg bg-[#1d3227] hover:bg-[#254032] border border-[#2d4e3d] text-xs font-semibold text-[#dcf0e4] flex items-center gap-1.5 transition cursor-pointer"
-          >
-            <List className="w-3.5 h-3.5 text-[#34d399]" />
-            <span>সূচীপত্র</span>
-          </button>
-
-          <button
-            type="button"
-            onClick={handleToggleBookmark}
-            className={`px-2 py-1.5 rounded-lg border text-xs font-semibold flex items-center gap-1 transition cursor-pointer ${
-              isCurrentBookmarked
-                ? 'bg-[#1a3e2a] border-[#34d399]/60 text-[#4ade80]'
-                : 'bg-[#1d3227] hover:bg-[#254032] border-[#2d4e3d] text-[#a6c2b2]'
-            }`}
-            title="এই পৃষ্ঠা বুকমার্ক করুন"
-          >
-            <Bookmark className={`w-3.5 h-3.5 ${isCurrentBookmarked ? 'fill-current' : ''}`} />
-          </button>
-        </div>
-
-        {/* Direct Page Jump */}
-        <form onSubmit={handlePageJumpSubmit} className="flex items-center gap-1">
-          <input
-            type="text"
-            inputMode="numeric"
-            value={pageInput}
-            onChange={(e) => setPageInput(e.target.value)}
-            className="w-12 py-1 px-1.5 text-center text-xs font-bold rounded-md bg-[#0d1611] border border-[#2d4e3d] text-[#4ade80] focus:outline-none focus:border-[#34d399]"
-            aria-label="পৃষ্ঠা নম্বর"
-          />
-          <span className="text-[11px] text-[#8da899]">/ {toBnDigits(totalPages)}</span>
-          <button
-            type="submit"
-            className="px-2 py-1 rounded-md bg-[#1f4630] hover:bg-[#27593d] text-[11px] font-bold text-[#4ade80] border border-[#2f6948] cursor-pointer"
-          >
-            যান
-          </button>
-        </form>
-
-        {/* Zoom Controls */}
-        <div className="flex items-center gap-1 bg-[#0d1611] px-1.5 py-0.5 rounded-lg border border-[#23382d]">
-          <button
-            type="button"
-            onClick={() => setZoom((z) => Math.max(0.75, +(z - 0.15).toFixed(2)))}
-            disabled={zoom <= 0.75}
-            className="p-1 text-[#a6c2b2] hover:text-white disabled:opacity-35 cursor-pointer"
-            title="ছোট করুন"
-          >
-            <ZoomOut className="w-3.5 h-3.5" />
-          </button>
-          <span className="px-1 text-[11px] font-mono text-[#dcf0e4]">
-            {toBnDigits(Math.round(zoom * 100))}%
+      {/* 2. Compact PDF Toolbar */}
+      {onlinePreviewUrl ? (
+        <div className="bg-[#16241d] border-b border-[#23382d] px-2.5 py-2 flex flex-wrap items-center justify-between gap-2 shrink-0">
+          <span className="text-[11px] font-semibold text-[#9fd3b6] truncate">
+            গুগল ড্রাইভ ভিউয়ার চালু আছে
           </span>
-          <button
-            type="button"
-            onClick={() => setZoom((z) => Math.min(2.2, +(z + 0.15).toFixed(2)))}
-            disabled={zoom >= 2.2}
-            className="p-1 text-[#a6c2b2] hover:text-white disabled:opacity-35 cursor-pointer"
-            title="বড় করুন"
-          >
-            <ZoomIn className="w-3.5 h-3.5" />
-          </button>
-          {zoom !== 1 && (
+
+          <div className="flex items-center gap-1.5">
+            {directDownloadUrl && (
+              <a
+                href={directDownloadUrl}
+                target="_blank"
+                rel="noopener noreferrer"
+                className="px-2.5 py-1.5 rounded-lg bg-[#194a31] hover:bg-[#205e3e] border border-[#2d7a53] text-[11px] font-bold text-[#dcfce7] flex items-center gap-1 transition"
+              >
+                <Download className="w-3.5 h-3.5 text-[#4ade80]" />
+                <span>ফোনে ডাউনলোড</span>
+              </a>
+            )}
+            <label className="px-2.5 py-1.5 rounded-lg bg-[#1d3227] hover:bg-[#254032] border border-[#2d4e3d] text-[11px] font-semibold text-[#dcf0e4] flex items-center gap-1 transition cursor-pointer">
+              <FolderUp className="w-3.5 h-3.5 text-[#34d399]" />
+              <span>অফলাইন ইমপোর্ট</span>
+              <input
+                type="file"
+                accept="application/pdf,.pdf"
+                onChange={handleLocalPdfImport}
+                className="hidden"
+              />
+            </label>
+          </div>
+        </div>
+      ) : (
+        <div className="bg-[#16241d] border-b border-[#23382d] px-2.5 py-2 flex flex-wrap items-center justify-between gap-2 shrink-0">
+          <div className="flex items-center gap-1.5">
             <button
               type="button"
-              onClick={() => setZoom(1)}
-              className="p-1 text-[#8bc2a4] hover:text-white cursor-pointer"
-              title="স্বাভাবিক মাপ"
+              onClick={() => {
+                setTocTab('chapters');
+                setShowTocSheet(true);
+              }}
+              className="px-2.5 py-1.5 rounded-lg bg-[#1d3227] hover:bg-[#254032] border border-[#2d4e3d] text-xs font-semibold text-[#dcf0e4] flex items-center gap-1.5 transition cursor-pointer"
             >
-              <RotateCcw className="w-3 h-3" />
+              <List className="w-3.5 h-3.5 text-[#34d399]" />
+              <span>সূচীপত্র</span>
             </button>
-          )}
+
+            <button
+              type="button"
+              onClick={handleToggleBookmark}
+              className={`px-2 py-1.5 rounded-lg border text-xs font-semibold flex items-center gap-1 transition cursor-pointer ${
+                isCurrentBookmarked
+                  ? 'bg-[#1a3e2a] border-[#34d399]/60 text-[#4ade80]'
+                  : 'bg-[#1d3227] hover:bg-[#254032] border-[#2d4e3d] text-[#a6c2b2]'
+              }`}
+              title="এই পৃষ্ঠা বুকমার্ক করুন"
+            >
+              <Bookmark className={`w-3.5 h-3.5 ${isCurrentBookmarked ? 'fill-current' : ''}`} />
+            </button>
+          </div>
+
+          {/* Direct Page Jump */}
+          <form onSubmit={handlePageJumpSubmit} className="flex items-center gap-1">
+            <input
+              type="text"
+              inputMode="numeric"
+              value={pageInput}
+              onChange={(e) => setPageInput(e.target.value)}
+              className="w-12 py-1 px-1.5 text-center text-xs font-bold rounded-md bg-[#0d1611] border border-[#2d4e3d] text-[#4ade80] focus:outline-none focus:border-[#34d399]"
+              aria-label="পৃষ্ঠা নম্বর"
+            />
+            <span className="text-[11px] text-[#8da899]">/ {toBnDigits(totalPages)}</span>
+            <button
+              type="submit"
+              className="px-2 py-1 rounded-md bg-[#1f4630] hover:bg-[#27593d] text-[11px] font-bold text-[#4ade80] border border-[#2f6948] cursor-pointer"
+            >
+              যান
+            </button>
+          </form>
+
+          {/* Zoom Controls */}
+          <div className="flex items-center gap-1 bg-[#0d1611] px-1.5 py-0.5 rounded-lg border border-[#23382d]">
+            <button
+              type="button"
+              onClick={() => setZoom((z) => Math.max(0.75, +(z - 0.15).toFixed(2)))}
+              disabled={zoom <= 0.75}
+              className="p-1 text-[#a6c2b2] hover:text-white disabled:opacity-35 cursor-pointer"
+              title="ছোট করুন"
+            >
+              <ZoomOut className="w-3.5 h-3.5" />
+            </button>
+            <span className="px-1 text-[11px] font-mono text-[#dcf0e4]">
+              {toBnDigits(Math.round(zoom * 100))}%
+            </span>
+            <button
+              type="button"
+              onClick={() => setZoom((z) => Math.min(2.2, +(z + 0.15).toFixed(2)))}
+              disabled={zoom >= 2.2}
+              className="p-1 text-[#a6c2b2] hover:text-white disabled:opacity-35 cursor-pointer"
+              title="বড় করুন"
+            >
+              <ZoomIn className="w-3.5 h-3.5" />
+            </button>
+            {zoom !== 1 && (
+              <button
+                type="button"
+                onClick={() => setZoom(1)}
+                className="p-1 text-[#8bc2a4] hover:text-white cursor-pointer"
+                title="স্বাভাবিক মাপ"
+              >
+                <RotateCcw className="w-3 h-3" />
+              </button>
+            )}
+          </div>
         </div>
-      </div>
+      )}
+
+      {importError && (
+        <div className="bg-red-950/90 border-b border-red-800 px-3 py-1.5 text-[11px] text-red-200 flex items-center justify-between gap-2 shrink-0">
+          <span>{importError}</span>
+          <button type="button" onClick={() => setImportError(null)} className="text-red-300 hover:text-white cursor-pointer">
+            <X className="w-3.5 h-3.5" />
+          </button>
+        </div>
+      )}
 
       {/* Active Chapter Indicator */}
-      <div className="bg-[#111c17] px-3 py-1 flex items-center justify-between text-[11px] text-[#98b4a4] border-b border-[#1f3228] shrink-0">
-        <span className="truncate">{activeChapter ? activeChapter.title : book.title}</span>
-        <span className="shrink-0 ml-2 text-[#4ade80] font-semibold">
-          পৃষ্ঠা {toBnDigits(currentPage)}
-        </span>
-      </div>
+      {!onlinePreviewUrl && (
+        <div className="bg-[#111c17] px-3 py-1 flex items-center justify-between text-[11px] text-[#98b4a4] border-b border-[#1f3228] shrink-0">
+          <span className="truncate">{activeChapter ? activeChapter.title : book.title}</span>
+          <span className="shrink-0 ml-2 text-[#4ade80] font-semibold">
+            পৃষ্ঠা {toBnDigits(currentPage)}
+          </span>
+        </div>
+      )}
 
-      {/* 3. Continuous Vertical Scroll PDF Viewport (Original Natural PDF Pages) */}
-      <div
-        ref={scrollContainerRef}
-        onScroll={handleScroll}
-        className="relative flex-1 overflow-auto bg-[#525659] py-3 px-2 sm:px-4"
-      >
-        {isLoadingDoc ? (
-          <div className="h-full flex flex-col items-center justify-center gap-3 text-center max-w-xs mx-auto">
-            <div className="w-12 h-12 rounded-2xl bg-[#16241d] border border-[#2a4a39] flex items-center justify-center text-[#34d399] shadow-md">
-              <Loader2 className="w-6 h-6 animate-spin" />
+      {/* 3. Continuous Vertical Scroll PDF Viewport or Online Drive Preview */}
+      {onlinePreviewUrl ? (
+        <div className="relative flex-1 bg-[#202428]">
+          <iframe
+            src={onlinePreviewUrl}
+            title={book.title}
+            className="w-full h-full border-0 bg-white"
+            allowFullScreen
+          />
+        </div>
+      ) : (
+        <div
+          ref={scrollContainerRef}
+          onScroll={handleScroll}
+          className="relative flex-1 overflow-auto bg-[#525659] py-3 px-2 sm:px-4"
+        >
+          {isLoadingDoc ? (
+            <div className="h-full flex flex-col items-center justify-center gap-3 text-center max-w-xs mx-auto">
+              <div className="w-12 h-12 rounded-2xl bg-[#16241d] border border-[#2a4a39] flex items-center justify-center text-[#34d399] shadow-md">
+                <Loader2 className="w-6 h-6 animate-spin" />
+              </div>
+              <div className="space-y-1">
+                <p className="text-sm font-bold text-white">{book.title} লোড হচ্ছে...</p>
+                <p className="text-xs text-gray-300">
+                  পৃষ্ঠা {toBnDigits(initialProgress.page)} থেকে ওপেন হচ্ছে
+                  {loadProgressPct > 0 ? ` (${toBnDigits(loadProgressPct)}%)` : ''}
+                </p>
+              </div>
             </div>
-            <div className="space-y-1">
-              <p className="text-sm font-bold text-white">{book.title} লোড হচ্ছে...</p>
-              <p className="text-xs text-gray-300">
-                পৃষ্ঠা {toBnDigits(initialProgress.page)} থেকে ওপেন হচ্ছে
-                {loadProgressPct > 0 ? ` (${toBnDigits(loadProgressPct)}%)` : ''}
-              </p>
-            </div>
-          </div>
-        ) : loadError ? (
-          <div className="h-full flex flex-col items-center justify-center text-center max-w-sm mx-auto p-6 gap-3">
-            <p className="text-sm font-semibold text-red-200">{loadError}</p>
-            <button
-              type="button"
-              onClick={onClose}
-              className="px-4 py-2 rounded-lg bg-[#163324] text-white text-xs font-bold cursor-pointer"
-            >
-              ফিরে যান
-            </button>
-          </div>
-        ) : (
-          <div className="space-y-3 pb-8">
-            {pdfDoc &&
-              pageNumbers.map((pageNum) => {
-                // Virtualize canvas rendering to a 9-page sliding window around scroll position
-                const shouldRender = Math.abs(pageNum - visibleWindowCenter) <= 4;
-
-                return (
-                  <div
-                    key={pageNum}
-                    ref={(el) => {
-                      pageContainerRefs.current[pageNum] = el;
-                    }}
-                    data-page={pageNum}
+          ) : loadError ? (
+            <div className="h-full flex flex-col items-center justify-center text-center max-w-sm mx-auto p-6 gap-3">
+              <p className="text-sm font-semibold text-red-200">{loadError}</p>
+              <div className="flex flex-wrap items-center justify-center gap-2">
+                {directDownloadUrl && (
+                  <a
+                    href={directDownloadUrl}
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    className="px-4 py-2 rounded-lg bg-emerald-700 text-white text-xs font-bold"
                   >
-                    <PdfPageCanvas
-                      pdfDoc={pdfDoc}
-                      pageNumber={pageNum}
-                      displayWidth={displayWidth}
-                      defaultAspectRatio={defaultAspectRatio}
-                      shouldRender={shouldRender}
-                    />
-                  </div>
-                );
-              })}
-          </div>
-        )}
-      </div>
+                    ফোনে ডাউনলোড
+                  </a>
+                )}
+                <label className="px-4 py-2 rounded-lg bg-[#1d3227] border border-[#2d4e3d] text-white text-xs font-bold cursor-pointer">
+                  অফলাইন ইমপোর্ট
+                  <input
+                    type="file"
+                    accept="application/pdf,.pdf"
+                    onChange={handleLocalPdfImport}
+                    className="hidden"
+                  />
+                </label>
+                <button
+                  type="button"
+                  onClick={onClose}
+                  className="px-4 py-2 rounded-lg bg-[#163324] text-white text-xs font-bold cursor-pointer"
+                >
+                  ফিরে যান
+                </button>
+              </div>
+            </div>
+          ) : (
+            <div className="space-y-3 pb-8">
+              {pdfDoc &&
+                pageNumbers.map((pageNum) => {
+                  // Virtualize canvas rendering to a 9-page sliding window around scroll position
+                  const shouldRender = Math.abs(pageNum - visibleWindowCenter) <= 4;
+
+                  return (
+                    <div
+                      key={pageNum}
+                      ref={(el) => {
+                        pageContainerRefs.current[pageNum] = el;
+                      }}
+                      data-page={pageNum}
+                    >
+                      <PdfPageCanvas
+                        pdfDoc={pdfDoc}
+                        pageNumber={pageNum}
+                        displayWidth={displayWidth}
+                        defaultAspectRatio={defaultAspectRatio}
+                        shouldRender={shouldRender}
+                      />
+                    </div>
+                  );
+                })}
+            </div>
+          )}
+        </div>
+      )}
 
       {/* 4. Table of Contents & Bookmarks Drawer */}
       {showTocSheet && (

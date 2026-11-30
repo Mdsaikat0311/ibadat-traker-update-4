@@ -3,6 +3,7 @@ import { ArrowLeft, Search, Pin, PinOff } from 'lucide-react';
 import { ALLAH_99_NAMES, AllahNameItem, getPinnedAllahNameIds, togglePinAllahNameId } from '../../data/allahNamesData';
 import { AllahNameDetailDialog } from '../dialogs/AllahNameDetailDialog';
 import { NotificationService } from '../../services/notificationService';
+import { useBackHandler } from '../../services/backNavigationService';
 
 interface Allah99NamesViewProps {
   onBack: () => void;
@@ -17,6 +18,19 @@ export const Allah99NamesView: React.FC<Allah99NamesViewProps> = ({
   const [selectedName, setSelectedName] = useState<AllahNameItem | null>(null);
   const [pinnedIds, setPinnedIds] = useState<number[]>(() => getPinnedAllahNameIds());
   const [longPressItem, setLongPressItem] = useState<AllahNameItem | null>(null);
+
+  useBackHandler(() => {
+    if (longPressItem) {
+      setLongPressItem(null);
+      return true;
+    }
+    if (selectedName) {
+      setSelectedName(null);
+      return true;
+    }
+    onBack();
+    return true;
+  }, true);
 
   // Long press timer refs to distinguish click vs long-press
   const longPressTimerRef = useRef<NodeJS.Timeout | null>(null);

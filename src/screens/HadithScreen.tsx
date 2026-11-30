@@ -29,6 +29,7 @@ import {
   subscribeHadithSync,
   toBengaliDigits
 } from '../services/hadithOfflineService';
+import { useBackHandler } from '../services/backNavigationService';
 
 interface HadithScreenProps {
   onShowAlert?: (msg: string, isSuccess: boolean) => void;
@@ -89,6 +90,30 @@ export const HadithScreen: React.FC<HadithScreenProps> = ({ onShowAlert }) => {
   const [loadingBookmarks, setLoadingBookmarks] = useState<boolean>(false);
 
   const [copiedId, setCopiedId] = useState<string | null>(null);
+
+  useBackHandler(() => {
+    if (showChapterModal) {
+      setShowChapterModal(false);
+      return true;
+    }
+    if (searchedSingleHadith) {
+      setSearchedSingleHadith(null);
+      return true;
+    }
+    if (selectedBook) {
+      setSelectedBook(null);
+      return true;
+    }
+    if (onlyBookmarks) {
+      setOnlyBookmarks(false);
+      return true;
+    }
+    if (searchQuery.trim()) {
+      setSearchQuery('');
+      return true;
+    }
+    return false;
+  }, true);
 
   // Subscribe to offline sync updates and trigger initial sync if needed
   useEffect(() => {

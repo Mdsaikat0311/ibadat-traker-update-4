@@ -23,6 +23,8 @@ import { MoreScreen } from './screens/MoreScreen';
 import { NotificationService } from './services/notificationService';
 import { FCMService } from './services/fcmService';
 import { initHadithOfflineAutoSync } from './services/hadithOfflineService';
+import { dispatchBackHandlers } from './services/backNavigationService';
+import { isCordovaOrLocalFileRuntime } from './services/pdfStorageService';
 import {
   auth,
   User,
@@ -46,26 +48,65 @@ export const App: React.FC = () => {
   const [currentViewingDate, setCurrentViewingDate] = useState<string>(repository.getTodayKey());
 
   const [openAllahNamesInDua, setOpenAllahNamesInDua] = useState<boolean>(false);
+  const [exitToastVisible, setExitToastVisible] = useState<boolean>(false);
 
-  const handleTabChange = useCallback((tab: TabId) => {
-    if (tab !== 'dua') {
-      setOpenAllahNamesInDua(false);
-    }
-    if (tab === 'salah') {
-      setActiveTab('amalnama');
-      setAmalnamaSubTab('salah');
-    } else if (tab === 'dhikr') {
-      setActiveTab('amalnama');
-      setAmalnamaSubTab('dhikr');
-    } else {
-      setActiveTab(tab);
+  const navHistoryRef = useRef<Array<{ tab: TabId; subTab: AmalnamaSubTab }>>([]);
+  const lastBackPressAtRef = useRef<number>(0);
+  const exitToastTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+
+  const pushNavHistory = useCallback((prevTab: TabId, prevSubTab: AmalnamaSubTab) => {
+    const history = navHistoryRef.current;
+    const last = history[history.length - 1];
+    if (last && last.tab === prevTab && last.subTab === prevSubTab) return;
+    history.push({ tab: prevTab, subTab: prevSubTab });
+    if (history.length > 30) {
+      history.shift();
     }
   }, []);
+
+  const handleAmalnamaSubTabChange = useCallback(
+    (nextSubTab: AmalnamaSubTab) => {
+      if (nextSubTab === amalnamaSubTab && activeTab === 'amalnama') return;
+      pushNavHistory(activeTab, amalnamaSubTab);
+      setAmalnamaSubTab(nextSubTab);
+    },
+    [activeTab, amalnamaSubTab, pushNavHistory]
+  );
+
+  const handleTabChange = useCallback(
+    (tab: TabId) => {
+      let targetTab: TabId = tab;
+      let targetSubTab: AmalnamaSubTab = amalnamaSubTab;
+
+      if (tab === 'salah') {
+        targetTab = 'amalnama';
+        targetSubTab = 'salah';
+      } else if (tab === 'dhikr') {
+        targetTab = 'amalnama';
+        targetSubTab = 'dhikr';
+      }
+
+      if (targetTab !== 'dua') {
+        setOpenAllahNamesInDua(false);
+      }
+
+      if (targetTab !== activeTab || (targetTab === 'amalnama' && targetSubTab !== amalnamaSubTab)) {
+        pushNavHistory(activeTab, amalnamaSubTab);
+      }
+
+      setActiveTab(targetTab);
+      if (targetTab === 'amalnama') {
+        setAmalnamaSubTab(targetSubTab);
+      }
+    },
+    [activeTab, amalnamaSubTab, pushNavHistory]
+  );
 
   const handleOpenAllahNames = useCallback(() => {
+    pushNavHistory(activeTab, amalnamaSubTab);
     setActiveTab('dua');
     setOpenAllahNamesInDua(true);
-  }, []);
+  }, [activeTab, amalnamaSubTab, pushNavHistory]);
 
   // Firebase Auth State
   const [currentUser, setCurrentUser] = useState<User | null>(auth.currentUser);
@@ -105,6 +146,142 @@ export const App: React.FC = () => {
   } | null>(null);
   // Entry popup showing random Hadith or Quran Ayah whenever user opens or enters the app
   const [entryReminderItem, setEntryReminderItem] = useState<EntryReminderItem | null>(() => getRandomEntryReminder());
+
+  const handleSystemBackRef = useRef<() => boolean>(() => false);
+  handleSystemBackRef.current = () => {
+    // 1. Close global top-most dialogs/alerts first
+    if (entryReminderItem) {
+      setEntryReminderItem(null);
+      return true;
+    }
+    if (pendingPastDateToggle) {
+      setPendingPastDateToggle(null);
+      return true;
+    }
+    if (showResetDialog) {
+      setShowResetDialog(false);
+      return true;
+    }
+    if (alertState) {
+      setAlertState(null);
+      return true;
+    }
+    if (leaderboardModal) {
+      setLeaderboardModal(null);
+      return true;
+    }
+    if (noteModal) {
+      setNoteModal(null);
+      return true;
+    }
+    if (reminderModal) {
+      setReminderModal(null);
+      return true;
+    }
+    if (detailsModal) {
+      setDetailsModal(null);
+      return true;
+    }
+
+    // 2. Delegate to currently visible screen / modal / sub-view (e.g., Surah reader, PDF viewer, Dua category, Hadith book)
+    if (dispatchBackHandlers()) {
+      return true;
+    }
+
+    // 3. Pop previous tab/sub-tab from navigation history
+    while (navHistoryRef.current.length > 0) {
+      const prev = navHistoryRef.current.pop()!;
+      if (prev.tab !== activeTab || (prev.tab === 'amalnama' && prev.subTab !== amalnamaSubTab)) {
+        if (prev.tab !== 'dua') {
+          setOpenAllahNamesInDua(false);
+        }
+        setActiveTab(prev.tab);
+        if (prev.tab === 'amalnama') {
+          setAmalnamaSubTab(prev.subTab);
+        }
+        return true;
+      }
+    }
+
+    // 4. If not already on the root Home tab (Amalnama -> Salah), go to Home before considering exit
+    if (activeTab !== 'amalnama' || amalnamaSubTab !== 'salah') {
+      setOpenAllahNamesInDua(false);
+      setActiveTab('amalnama');
+      setAmalnamaSubTab('salah');
+      return true;
+    }
+
+    // 5. At root home screen: require double-back within 2 seconds to exit cleanly
+    const now = Date.now();
+    if (now - lastBackPressAtRef.current < 2000) {
+      if (exitToastTimerRef.current) {
+        clearTimeout(exitToastTimerRef.current);
+        exitToastTimerRef.current = null;
+      }
+      setExitToastVisible(false);
+      return false; // Allow exit
+    }
+
+    lastBackPressAtRef.current = now;
+    setExitToastVisible(true);
+    if (exitToastTimerRef.current) {
+      clearTimeout(exitToastTimerRef.current);
+    }
+    exitToastTimerRef.current = setTimeout(() => {
+      setExitToastVisible(false);
+    }, 2000);
+    return true;
+  };
+
+  useEffect(() => {
+    const onCordovaBackButton = (e: Event) => {
+      e.preventDefault();
+      e.stopPropagation();
+      const stayedInsideApp = handleSystemBackRef.current();
+      if (!stayedInsideApp) {
+        const navAny = navigator as any;
+        if (navAny?.app?.exitApp) {
+          navAny.app.exitApp();
+        }
+      }
+    };
+
+    document.addEventListener('backbutton', onCordovaBackButton, false);
+    const onDeviceReady = () => {
+      document.removeEventListener('backbutton', onCordovaBackButton, false);
+      document.addEventListener('backbutton', onCordovaBackButton, false);
+    };
+    document.addEventListener('deviceready', onDeviceReady, false);
+
+    // Web / PWA fallback (skip pushing history state inside Cordova native container)
+    let cleanupPopstate: (() => void) | undefined;
+    if (!isCordovaOrLocalFileRuntime() && typeof window !== 'undefined' && window.history) {
+      try {
+        if (!window.history.state?.ibadatBackGuard) {
+          window.history.pushState({ ibadatBackGuard: true }, '');
+        }
+        const onPopState = () => {
+          const stayedInsideApp = handleSystemBackRef.current();
+          if (stayedInsideApp) {
+            try {
+              window.history.pushState({ ibadatBackGuard: true }, '');
+            } catch {}
+          }
+        };
+        window.addEventListener('popstate', onPopState);
+        cleanupPopstate = () => window.removeEventListener('popstate', onPopState);
+      } catch {}
+    }
+
+    return () => {
+      document.removeEventListener('backbutton', onCordovaBackButton, false);
+      document.removeEventListener('deviceready', onDeviceReady, false);
+      cleanupPopstate?.();
+      if (exitToastTimerRef.current) {
+        clearTimeout(exitToastTimerRef.current);
+      }
+    };
+  }, []);
 
   const showAlert = useCallback((message: string, isSuccess: boolean) => {
     setAlertState({ msg: message, isSuccess });
@@ -757,7 +934,7 @@ export const App: React.FC = () => {
         {(activeTab === 'amalnama' || activeTab === 'salah' || activeTab === 'dhikr') && (
           <AmalnamaScreen
             currentSubTab={amalnamaSubTab}
-            onSubTabChange={setAmalnamaSubTab}
+            onSubTabChange={handleAmalnamaSubTabChange}
             dateDisplayStr={dateDisplayStr}
             onGoToToday={handleGoToToday}
             onOpenSettings={() => handleTabChange('settings')}
@@ -790,6 +967,7 @@ export const App: React.FC = () => {
         <div className={activeTab === 'quran' ? 'contents' : 'hidden'}>
           <QuranScreen
             onShowAlert={showAlert}
+            isActive={activeTab === 'quran'}
           />
         </div>
 
@@ -943,6 +1121,13 @@ export const App: React.FC = () => {
           item={entryReminderItem}
           onDismiss={() => setEntryReminderItem(null)}
         />
+      )}
+
+      {/* Subtle double-back exit confirmation toast */}
+      {exitToastVisible && (
+        <div className="fixed bottom-20 left-1/2 -translate-x-1/2 z-[70] px-4 py-2 rounded-full bg-slate-900/95 text-white text-xs font-medium shadow-lg border border-slate-700/60 pointer-events-none whitespace-nowrap">
+          অ্যাপ থেকে বের হতে আবার ব্যাক চাপুন
+        </div>
       )}
     </div>
   );

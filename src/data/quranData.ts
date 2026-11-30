@@ -654,15 +654,39 @@ export const fetchSurahAyahs = async (surahNumber: number, signal?: AbortSignal)
 
   try {
     // 4. Fetch from AlQuran Cloud API: Uthmani Arabic, Bengali Translation, English Transliteration
-    const response = await fetch(
-      `https://api.alquran.cloud/v1/surah/${surahNumber}/editions/quran-uthmani,bn.bengali,en.transliteration`,
-      { signal }
-    );
-    if (!response.ok) {
-      throw new Error(`Failed to fetch surah ${surahNumber}`);
+    const apiUrl = `https://api.alquran.cloud/v1/surah/${surahNumber}/editions/quran-uthmani,bn.bengali,en.transliteration`;
+    let json: any = null;
+
+    try {
+      const response = await fetch(apiUrl, { signal, credentials: 'omit' });
+      if (!response.ok) {
+        throw new Error(`Failed to fetch surah ${surahNumber}`);
+      }
+      json = await response.json();
+    } catch (fetchErr) {
+      if ((fetchErr as Error)?.name === 'AbortError') throw fetchErr;
+      const httpPlugin = typeof window !== 'undefined' ? (window as any).cordova?.plugin?.http : null;
+      if (!httpPlugin?.sendRequest) {
+        throw fetchErr;
+      }
+      json = await new Promise<any>((resolve, reject) => {
+        httpPlugin.sendRequest(
+          apiUrl,
+          { method: 'get', responseType: 'text', timeout: 25, followRedirect: true },
+          (resp: any) => {
+            try {
+              const parsed = typeof resp?.data === 'string' ? JSON.parse(resp.data) : resp?.data;
+              resolve(parsed);
+            } catch (parseErr) {
+              reject(parseErr);
+            }
+          },
+          (err: any) => reject(new Error(err?.error || `HTTP ${err?.status || 0}`))
+        );
+      });
     }
-    const json = await response.json();
-    if (json.code !== 200 || !json.data || json.data.length < 2) {
+
+    if (!json || json.code !== 200 || !json.data || json.data.length < 2) {
       throw new Error(`Invalid data received for surah ${surahNumber}`);
     }
 

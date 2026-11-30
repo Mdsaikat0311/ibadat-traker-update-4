@@ -15,6 +15,7 @@ import { DUA_CATEGORIES, DuaCategory, DuaItem } from '../data/duaBank';
 import { NotificationService } from '../services/notificationService';
 import { ALLAH_99_NAMES } from '../data/allahNamesData';
 import { Allah99NamesView } from '../components/names/Allah99NamesView';
+import { useBackHandler } from '../services/backNavigationService';
 
 interface DuaScreenProps {
   onShowAlert?: (msg: string, isSuccess: boolean) => void;
@@ -26,6 +27,24 @@ export const DuaScreen: React.FC<DuaScreenProps> = ({ onShowAlert, initialShowAl
   const [selectedCategory, setSelectedCategory] = useState<DuaCategory | null>(null);
   const [searchQuery, setSearchQuery] = useState('');
   const [onlyBookmarks, setOnlyBookmarks] = useState(false);
+
+  useBackHandler(() => {
+    if (showAllahNames) {
+      setShowAllahNames(false);
+      return true;
+    }
+    if (selectedCategory || onlyBookmarks) {
+      setSelectedCategory(null);
+      setOnlyBookmarks(false);
+      setSearchQuery('');
+      return true;
+    }
+    if (searchQuery.trim()) {
+      setSearchQuery('');
+      return true;
+    }
+    return false;
+  }, true);
   const [fontSizeLevel, setFontSizeLevel] = useState<number>(() => {
     try {
       return parseInt(localStorage.getItem('dua_font_size') || '1', 10);

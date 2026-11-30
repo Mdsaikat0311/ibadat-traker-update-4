@@ -50,6 +50,8 @@ import {
   getDownloadedSurahNumbers,
   getDownloadedAudioSurahNumbers,
   getOfflineAudioUrl,
+  getOfflineAudioDataUrl,
+  buildAyahAudioCandidateUrls,
   downloadSurahAudioOffline,
   deleteOfflineSurah,
   clearAllOfflineQuranData
@@ -62,15 +64,17 @@ import {
   renderTajweedAyah
 } from '../utils/tajweedService';
 import { TajweedSettingModal } from '../components/quran/TajweedSettingModal';
+import { useBackHandler } from '../services/backNavigationService';
 
 type QuranSubTab = 'SURAH' | 'JUZ' | 'BOOKMARK';
 
 interface QuranScreenProps {
   onShowAlert?: (message: string, isSuccess: boolean) => void;
   onReadingChange?: (isReading: boolean) => void;
+  isActive?: boolean;
 }
 
-export const QuranScreen: React.FC<QuranScreenProps> = ({ onShowAlert, onReadingChange }) => {
+export const QuranScreen: React.FC<QuranScreenProps> = ({ onShowAlert, onReadingChange, isActive = true }) => {
   // Navigation & Subtabs
   const [subTab, setSubTab] = useState<QuranSubTab>('SURAH');
   const [searchQuery, setSearchQuery] = useState<string>('');
@@ -243,6 +247,44 @@ export const QuranScreen: React.FC<QuranScreenProps> = ({ onShowAlert, onReading
     );
   }, [searchQuery]);
 
+  // Handle mobile Back button / gesture cleanly inside QuranScreen
+  useBackHandler(() => {
+    if (selectedAyahForSheet) {
+      setSelectedAyahForSheet(null);
+      return true;
+    }
+    if (showTajweedModal) {
+      setShowTajweedModal(false);
+      return true;
+    }
+    if (showSettingsModal) {
+      setShowSettingsModal(false);
+      return true;
+    }
+    if (showRepeaterModal) {
+      setShowRepeaterModal(false);
+      return true;
+    }
+    if (showOfflineModal) {
+      setShowOfflineModal(false);
+      return true;
+    }
+    if (isSearchOpen) {
+      setIsSearchOpen(false);
+      setSearchQuery('');
+      return true;
+    }
+    if (selectedSurah) {
+      setSelectedSurah(null);
+      return true;
+    }
+    if (subTab !== 'SURAH') {
+      setSubTab('SURAH');
+      return true;
+    }
+    return false;
+  }, isActive);
+
   // Load Ayahs when a Surah is selected
   useEffect(() => {
     if (!selectedSurah) {
@@ -408,11 +450,7 @@ export const QuranScreen: React.FC<QuranScreenProps> = ({ onShowAlert, onReading
   };
 
   const playSingleAyahAudio = async (ayah: Ayah, surahNumber: number = selectedSurah?.number || 1) => {
-    if (!ayah.audioUrl) {
-      onShowAlert?.('এই আয়াতের অডিও পাওয়া যায়নি।', false);
-      return;
-    }
-
+    const onlineCandidates = buildAyahAudioCandidateUrls(surahNumber, ayah);
     const requestId = ++audioRequestIdRef.current;
     const offlineObjectUrl = await getOfflineAudioUrl(surahNumber, ayah.numberInSurah);
 
@@ -425,47 +463,84 @@ export const QuranScreen: React.FC<QuranScreenProps> = ({ onShowAlert, onReading
       return;
     }
 
+    if (!offlineObjectUrl && onlineCandidates.length === 0) {
+      onShowAlert?.('এই আয়াতের অডিও পাওয়া যায়নি।', false);
+      return;
+    }
+
     if (!audioRef.current) {
       audioRef.current = new Audio();
       audioRef.current.preload = 'auto';
     }
+
+    const markPlayingSuccess = () => {
+      if (requestId !== audioRequestIdRef.current) return;
+      setIsPlayingAudio(true);
+      setCurrentPlayingAyah(ayah.numberInSurah);
+      setCurrentPlayingSurahNumber(surahNumber);
+      updateMediaSession(surahNumber, ayah.numberInSurah, true);
+      setTimeout(() => {
+        document.getElementById(`ayah-${ayah.numberInSurah}`)?.scrollIntoView({ behavior: 'smooth', block: 'center' });
+      }, 100);
+    };
+
+    audioRef.current.onended = () => {
+      handleAudioEnded(surahNumber, ayah.numberInSurah);
+    };
 
     revokeActiveAudioObjectUrl();
     if (offlineObjectUrl) {
       activeAudioObjectUrlRef.current = offlineObjectUrl;
       audioRef.current.src = offlineObjectUrl;
     } else {
-      audioRef.current.src = ayah.audioUrl;
+      audioRef.current.src = onlineCandidates[0];
     }
 
     audioRef.current.playbackRate = repeaterConfig.speed || 1.0;
-    audioRef.current
-      .play()
-      .then(() => {
-        if (requestId !== audioRequestIdRef.current) return;
-        setIsPlayingAudio(true);
-        setCurrentPlayingAyah(ayah.numberInSurah);
-        setCurrentPlayingSurahNumber(surahNumber);
-        updateMediaSession(surahNumber, ayah.numberInSurah, true);
-        setTimeout(() => {
-          document.getElementById(`ayah-${ayah.numberInSurah}`)?.scrollIntoView({ behavior: 'smooth', block: 'center' });
-        }, 100);
-      })
-      .catch((e) => {
-        if (requestId !== audioRequestIdRef.current) return;
-        console.warn("Audio playback error:", e);
-        setIsPlayingAudio(false);
-        onShowAlert?.(
-          offlineObjectUrl
-            ? 'অফলাইন অডিও প্লে করতে সমস্যা হয়েছে।'
-            : 'অডিও প্লে করতে সমস্যা হয়েছে। ইন্টারনেট সংযোগ চেক করুন অথবা অডিও ডাউনলোড করুন।',
-          false
-        );
-      });
+    try {
+      await audioRef.current.play();
+      markPlayingSuccess();
+    } catch (e) {
+      if (requestId !== audioRequestIdRef.current) return;
 
-    audioRef.current.onended = () => {
-      handleAudioEnded(surahNumber, ayah.numberInSurah);
-    };
+      // Fallback 1: If Android WebView rejects blob: URL for offline audio, try base64 data URL
+      if (offlineObjectUrl) {
+        try {
+          const dataUrl = await getOfflineAudioDataUrl(surahNumber, ayah.numberInSurah);
+          if (requestId !== audioRequestIdRef.current) return;
+          if (dataUrl && audioRef.current) {
+            revokeActiveAudioObjectUrl();
+            audioRef.current.src = dataUrl;
+            audioRef.current.playbackRate = repeaterConfig.speed || 1.0;
+            await audioRef.current.play();
+            markPlayingSuccess();
+            return;
+          }
+        } catch {}
+      } else if (onlineCandidates.length > 1 && audioRef.current) {
+        // Fallback 2: Try secondary online CDN mirror if primary online URL failed
+        for (let idx = 1; idx < onlineCandidates.length; idx++) {
+          if (requestId !== audioRequestIdRef.current) return;
+          try {
+            audioRef.current.src = onlineCandidates[idx];
+            audioRef.current.playbackRate = repeaterConfig.speed || 1.0;
+            await audioRef.current.play();
+            markPlayingSuccess();
+            return;
+          } catch {}
+        }
+      }
+
+      if (requestId !== audioRequestIdRef.current) return;
+      console.warn("Audio playback error:", e);
+      setIsPlayingAudio(false);
+      onShowAlert?.(
+        offlineObjectUrl
+          ? 'অফলাইন অডিও প্লে করতে সমস্যা হয়েছে।'
+          : 'অডিও প্লে করতে সমস্যা হয়েছে। ইন্টারনেট সংযোগ চেক করুন অথবা অডিও ডাউনলোড করুন।',
+        false
+      );
+    }
   };
 
   const playVerse = async (surahNumber: number, ayahNumber: number) => {
@@ -1048,8 +1123,8 @@ export const QuranScreen: React.FC<QuranScreenProps> = ({ onShowAlert, onReading
             </div>
           </div>
 
-          {/* Offline Status & Audio Download Strip for Current Surah */}
-          {!loadingAyahs && ayahs.length > 0 && (
+          {/* Offline Status & Audio Download Strip for Current Surah (hides once audio is downloaded) */}
+          {!loadingAyahs && ayahs.length > 0 && !downloadedAudioSet.has(selectedSurah.number) && (
             <div className="flex items-center justify-between gap-2 px-3 py-2 rounded-xl bg-[#101914] border border-[#1a2921] text-[11px]">
               <div className="flex items-center gap-1.5 text-emerald-300/90 min-w-0">
                 <CheckCircle2 className="w-3.5 h-3.5 text-emerald-400 shrink-0" />
@@ -1066,11 +1141,6 @@ export const QuranScreen: React.FC<QuranScreenProps> = ({ onShowAlert, onReading
                     অডিও {toBengaliNumber(audioDownloadProgress.done)}/{toBengaliNumber(audioDownloadProgress.total)} (বাতিল)
                   </span>
                 </button>
-              ) : downloadedAudioSet.has(selectedSurah.number) ? (
-                <span className="flex items-center gap-1 px-2 py-0.5 rounded-lg bg-emerald-950/60 border border-emerald-700/40 text-emerald-300 shrink-0">
-                  <CheckCircle2 className="w-3 h-3" />
-                  <span>অফলাইন অডিও</span>
-                </span>
               ) : (
                 <button
                   onClick={handleDownloadCurrentSurahAudio}
