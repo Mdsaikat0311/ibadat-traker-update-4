@@ -135,6 +135,42 @@ export const SettingsScreen: React.FC<SettingsScreenProps> = ({
   const intervals = [10, 15, 20, 25, 30, 35, 40, 45, 50, 55, 60];
   const maxDate = new Date().toISOString().split('T')[0];
 
+  const getFriendlyAuthError = (err: any, fallback: string): string => {
+    const code = err?.code || '';
+    if (code === 'firebase/not-configured') {
+      return 'এই প্রজেক্টে এখনো ফায়ারবেস কনফিগার ভ্যারিয়েবল (VITE_FIREBASE_*) সেট করা নেই। GitHub থেকে ইম্পোর্ট করার পর নিরাপত্তার কারণে পুরোনো কী-গুলো সরিয়ে নেওয়া হয়েছে। আপনার ফায়ারবেস প্রজেক্টের কী-গুলো AI Studio-এর Secrets/Environment Variables-এ যোগ করলেই লগইন ও সিঙ্ক কাজ করবে।';
+    }
+    if (
+      code === 'auth/invalid-credential' ||
+      code === 'auth/wrong-password' ||
+      code === 'auth/user-not-found'
+    ) {
+      return 'ভুল ইমেইল বা পাসওয়ার্ড।';
+    }
+    if (code === 'auth/invalid-email') {
+      return 'সঠিক ইমেইল ঠিকানা লিখুন।';
+    }
+    if (code === 'auth/email-already-in-use') {
+      return 'এই ইমেইল দিয়ে ইতোমধ্যে অ্যাকাউন্ট তৈরি করা হয়েছে।';
+    }
+    if (code === 'auth/weak-password') {
+      return 'পাসওয়ার্ড অন্তত ৬ অক্ষরের হতে হবে।';
+    }
+    if (code === 'auth/network-request-failed') {
+      return 'ইন্টারনেট বা ফায়ারবেস সার্ভারের সাথে সংযোগ স্থাপন করা যায়নি।';
+    }
+    if (code === 'auth/too-many-requests') {
+      return 'অতিরিক্ত চেষ্টার কারণে সাময়িকভাবে ব্লক করা হয়েছে। কিছুক্ষণ পর চেষ্টা করুন।';
+    }
+    if (code === 'auth/unauthorized-domain') {
+      return 'এই ওয়েব ডোমেইনটি আপনার Firebase Console > Authentication > Authorized domains-এ যুক্ত করা নেই।';
+    }
+    if (code === 'auth/operation-not-allowed') {
+      return 'Firebase Console-এ Email/Password সাইন-ইন চালু করা নেই।';
+    }
+    return err?.message || fallback;
+  };
+
   const handleLoginSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!loginEmail.trim() || !loginPassword.trim()) {
@@ -146,13 +182,7 @@ export const SettingsScreen: React.FC<SettingsScreenProps> = ({
     try {
       await onLogin(loginEmail.trim(), loginPassword);
     } catch (err: any) {
-      let msg = "লগইন ব্যর্থ হয়েছে।";
-      if (err?.code === 'auth/invalid-credential' || err?.code === 'auth/wrong-password' || err?.code === 'auth/user-not-found') {
-        msg = "ভুল ইমেইল বা পাসওয়ার্ড।";
-      } else if (err?.message) {
-        msg = err.message;
-      }
-      setAuthError(msg);
+      setAuthError(getFriendlyAuthError(err, 'লগইন ব্যর্থ হয়েছে।'));
     } finally {
       setAuthLoading(false);
     }
@@ -169,15 +199,7 @@ export const SettingsScreen: React.FC<SettingsScreenProps> = ({
     try {
       await onRegister(registerName.trim(), registerEmail.trim(), registerPassword);
     } catch (err: any) {
-      let msg = "রেজিস্ট্রেশন ব্যর্থ হয়েছে।";
-      if (err?.code === 'auth/email-already-in-use') {
-        msg = "এই ইমেইল দিয়ে ইতোমধ্যে অ্যাকাউন্ট তৈরি করা হয়েছে।";
-      } else if (err?.code === 'auth/weak-password') {
-        msg = "পাসওয়ার্ড অন্তত ৬ অক্ষরের হতে হবে।";
-      } else if (err?.message) {
-        msg = err.message;
-      }
-      setAuthError(msg);
+      setAuthError(getFriendlyAuthError(err, 'রেজিস্ট্রেশন ব্যর্থ হয়েছে।'));
     } finally {
       setAuthLoading(false);
     }
@@ -246,8 +268,8 @@ export const SettingsScreen: React.FC<SettingsScreenProps> = ({
 
             {/* Error message */}
             {authError && (
-              <div className="mx-5 mt-4 p-3 bg-red-50 border border-red-200 rounded-lg text-xs text-red-700 flex items-center gap-2">
-                <AlertTriangle className="w-4 h-4 text-red-500 shrink-0" />
+              <div className="mx-5 mt-4 p-3 bg-red-50 border border-red-200 rounded-lg text-xs text-red-700 flex items-start gap-2 leading-relaxed">
+                <AlertTriangle className="w-4 h-4 text-red-500 shrink-0 mt-0.5" />
                 <span>{authError}</span>
               </div>
             )}

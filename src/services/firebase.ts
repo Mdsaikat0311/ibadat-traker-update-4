@@ -33,15 +33,24 @@ const firebaseConfig = {
 };
 
 export const isFirebaseConfigured = Boolean(
-  firebaseConfig.apiKey && firebaseConfig.projectId && firebaseConfig.databaseURL
+  firebaseConfig.apiKey && firebaseConfig.projectId
 );
 
 const app = isFirebaseConfigured
   ? (!getApps().length ? initializeApp(firebaseConfig) : getApp())
   : null;
 
+let rtdbInstance: ReturnType<typeof getDatabase> | null = null;
+if (app && firebaseConfig.databaseURL) {
+  try {
+    rtdbInstance = getDatabase(app);
+  } catch (err) {
+    console.warn('Failed to initialize Firebase Realtime Database:', err);
+  }
+}
+
 export const auth = (app ? getAuth(app) : { currentUser: null }) as unknown as ReturnType<typeof getAuth>;
-export const db = (app ? getDatabase(app) : null) as unknown as ReturnType<typeof getDatabase>;
+export const db = rtdbInstance as unknown as ReturnType<typeof getDatabase>;
 
 // Helper for formatted date key YYYY-MM-DD
 export function getDateKey(dateObj: Date): string {
@@ -645,16 +654,24 @@ const safeOnAuthStateChanged: typeof onAuthStateChanged = ((authInstance: any, n
   return onAuthStateChanged(authInstance, nextOrObserver, error, completed);
 }) as typeof onAuthStateChanged;
 
+function createNotConfiguredError(): Error & { code: string } {
+  const err = new Error(
+    'ফায়ারবেস কনফিগার করা নেই। AI Studio-এর Environment Variables / Secrets-এ VITE_FIREBASE_* ভ্যারিয়েবলগুলো যুক্ত করুন।'
+  ) as Error & { code: string };
+  err.code = 'firebase/not-configured';
+  return err;
+}
+
 const safeCreateUserWithEmailAndPassword: typeof createUserWithEmailAndPassword = ((authInstance: any, email: string, password: string) => {
   if (!isFirebaseConfigured || !app) {
-    return Promise.reject(new Error('Firebase is not configured. Please set VITE_FIREBASE_* environment variables.'));
+    return Promise.reject(createNotConfiguredError());
   }
   return createUserWithEmailAndPassword(authInstance, email, password);
 }) as typeof createUserWithEmailAndPassword;
 
 const safeSignInWithEmailAndPassword: typeof signInWithEmailAndPassword = ((authInstance: any, email: string, password: string) => {
   if (!isFirebaseConfigured || !app) {
-    return Promise.reject(new Error('Firebase is not configured. Please set VITE_FIREBASE_* environment variables.'));
+    return Promise.reject(createNotConfiguredError());
   }
   return signInWithEmailAndPassword(authInstance, email, password);
 }) as typeof signInWithEmailAndPassword;

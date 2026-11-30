@@ -97,6 +97,12 @@ export const App: React.FC = () => {
   const [leaderboardModal, setLeaderboardModal] = useState<{ metric: string; title: string } | null>(null);
   const [alertState, setAlertState] = useState<{ msg: string; isSuccess: boolean } | null>(null);
   const [showResetDialog, setShowResetDialog] = useState<boolean>(false);
+  const [pendingPastDateToggle, setPendingPastDateToggle] = useState<{
+    category: string;
+    taskKey: string;
+    dateKey: string;
+    willEnable: boolean;
+  } | null>(null);
   // Entry popup showing random Hadith or Quran Ayah whenever user opens or enters the app
   const [entryReminderItem, setEntryReminderItem] = useState<EntryReminderItem | null>(() => getRandomEntryReminder());
 
@@ -401,40 +407,65 @@ export const App: React.FC = () => {
   };
 
   // Instant local UI updates with debounced background cloud sync
+  const executeToggleTask = useCallback(
+    (category: string, taskKey: string, dateKey: string) => {
+      repository.toggleTask(category, dateKey, taskKey);
+      if (category === "salah") {
+        setSalahLog(repository.getLog("salah", dateKey));
+      } else if (category === "nawafil") {
+        setNawafilLog(repository.getLog("nawafil", dateKey));
+      } else if (category === "dhikr") {
+        setDhikrLog(repository.getLog("dhikr", dateKey));
+      } else if (category === "specialAmal") {
+        setSpecialAmalLog(repository.getLog("specialAmal", dateKey));
+      } else if (category === "morning") {
+        setMorningLog(repository.getLog("morning", dateKey));
+      } else if (category === "nightly") {
+        setNightlyLog(repository.getLog("nightly", dateKey));
+      } else if (category === "quran") {
+        setQuranLog(repository.getLog("quran", dateKey));
+      }
+      saveToFirebaseCloud(dateKey);
+    },
+    [saveToFirebaseCloud]
+  );
+
+  const requestToggleTask = useCallback(
+    (category: string, taskKey: string) => {
+      const today = repository.getTodayKey();
+      if (currentViewingDate > today) return;
+
+      if (currentViewingDate < today) {
+        const currentLog = repository.getLog(category, currentViewingDate);
+        const willEnable = !Boolean(currentLog[taskKey]);
+        setPendingPastDateToggle({
+          category,
+          taskKey,
+          dateKey: currentViewingDate,
+          willEnable
+        });
+        return;
+      }
+
+      executeToggleTask(category, taskKey, currentViewingDate);
+    },
+    [currentViewingDate, executeToggleTask]
+  );
+
   const handleToggleSalah = (key: string) => {
-    if (currentViewingDate > repository.getTodayKey()) return;
-    repository.toggleTask("salah", currentViewingDate, key);
-    setSalahLog(repository.getLog("salah", currentViewingDate));
-    saveToFirebaseCloud(currentViewingDate);
+    requestToggleTask("salah", key);
   };
 
   const handleToggleNawafil = (key: string) => {
-    if (currentViewingDate > repository.getTodayKey()) return;
-    repository.toggleTask("nawafil", currentViewingDate, key);
-    setNawafilLog(repository.getLog("nawafil", currentViewingDate));
-    saveToFirebaseCloud(currentViewingDate);
+    requestToggleTask("nawafil", key);
   };
 
   const handleToggleDhikr = (key: string) => {
-    if (currentViewingDate > repository.getTodayKey()) return;
-    repository.toggleTask("dhikr", currentViewingDate, key);
-    setDhikrLog(repository.getLog("dhikr", currentViewingDate));
-    saveToFirebaseCloud(currentViewingDate);
+    requestToggleTask("dhikr", key);
   };
 
   const handleToggleRoutineTask = (category: string, taskKey: string) => {
-    if (currentViewingDate > repository.getTodayKey()) return;
-    repository.toggleTask(category, currentViewingDate, taskKey);
-    if (category === "specialAmal") {
-      setSpecialAmalLog(repository.getLog("specialAmal", currentViewingDate));
-    } else if (category === "morning") {
-      setMorningLog(repository.getLog("morning", currentViewingDate));
-    } else if (category === "nightly") {
-      setNightlyLog(repository.getLog("nightly", currentViewingDate));
-    } else if (category === "quran") {
-      setQuranLog(repository.getLog("quran", currentViewingDate));
-    }
-    saveToFirebaseCloud(currentViewingDate);
+    requestToggleTask(category, taskKey);
   };
 
   const handleGetTaskStats = useCallback((category: string, taskKey: string): TaskStats => {
@@ -880,6 +911,28 @@ export const App: React.FC = () => {
           isConfirm={true}
           onConfirm={handleConfirmReset}
           onDismiss={() => setShowResetDialog(false)}
+        />
+      )}
+
+      {pendingPastDateToggle && (
+        <CustomAlertDialog
+          title="⚠️ পূর্বের দিনের পয়েন্ট পরিবর্তনের সতর্কতা!"
+          message={
+            pendingPastDateToggle.willEnable
+              ? `সতর্কতা: আপনি পূর্বের তারিখ (${dateDisplayStr})-এর একটি ইবাদতের বাটন অন করে পয়েন্ট বাড়াতে (আপগ্রেড করতে) যাচ্ছেন। পূর্বের ডেটা পরিবর্তন করলে আপনার সংরক্ষিত স্কোর ও মোট পয়েন্ট পরিবর্তিত হবে। আপনি কি নিশ্চিতভাবে এটি পরিবর্তন করতে চান?`
+              : `সতর্কতা: আপনি পূর্বের তারিখ (${dateDisplayStr})-এর একটি ইবাদতের বাটন অফ করে পয়েন্ট কমাতে যাচ্ছেন। পূর্বের ডেটা পরিবর্তন করলে আপনার সংরক্ষিত স্কোর ও মোট পয়েন্ট পরিবর্তিত হবে। আপনি কি নিশ্চিতভাবে এটি পরিবর্তন করতে চান?`
+          }
+          isSuccess={false}
+          isConfirm={true}
+          onConfirm={() => {
+            executeToggleTask(
+              pendingPastDateToggle.category,
+              pendingPastDateToggle.taskKey,
+              pendingPastDateToggle.dateKey
+            );
+            setPendingPastDateToggle(null);
+          }}
+          onDismiss={() => setPendingPastDateToggle(null)}
         />
       )}
 
