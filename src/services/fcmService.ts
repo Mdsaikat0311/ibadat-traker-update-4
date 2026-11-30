@@ -1,6 +1,7 @@
 import { ref, update, onValue } from 'firebase/database';
 import { db, auth, isFirebaseConfigured } from './firebase';
 import { NotificationService } from './notificationService';
+import firebasePublicConfig from '../config/firebasePublicConfig.json';
 
 // Typing declarations for various Cordova Push / Firebase Messaging plugins
 declare global {
@@ -212,7 +213,7 @@ class FCMServiceClass {
       try {
         const push = window.PushNotification.init({
           android: {
-            senderID: import.meta.env.VITE_FIREBASE_MESSAGING_SENDER_ID || "",
+            senderID: import.meta.env.VITE_FIREBASE_MESSAGING_SENDER_ID || firebasePublicConfig.messagingSenderId || "",
             sound: true,
             vibrate: true,
             clearBadge: true,

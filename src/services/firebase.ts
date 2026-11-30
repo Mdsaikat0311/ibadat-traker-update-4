@@ -17,19 +17,20 @@ import {
   onValue
 } from 'firebase/database';
 import { LeaderboardUser, CommunityUserState } from '../types/ibadat';
+import firebasePublicConfig from '../config/firebasePublicConfig.json';
 
 export type { CommunityUserState };
 
-// Configuration from environment variables
+// Configuration from environment variables with fallback to public web client config (needed for Cordova / static builds without .env)
 const firebaseConfig = {
-  apiKey: import.meta.env.VITE_FIREBASE_API_KEY || "",
-  authDomain: import.meta.env.VITE_FIREBASE_AUTH_DOMAIN || "",
-  databaseURL: import.meta.env.VITE_FIREBASE_DATABASE_URL || "",
-  projectId: import.meta.env.VITE_FIREBASE_PROJECT_ID || "",
-  storageBucket: import.meta.env.VITE_FIREBASE_STORAGE_BUCKET || "",
-  messagingSenderId: import.meta.env.VITE_FIREBASE_MESSAGING_SENDER_ID || "",
-  appId: import.meta.env.VITE_FIREBASE_APP_ID || "",
-  measurementId: import.meta.env.VITE_FIREBASE_MEASUREMENT_ID || ""
+  apiKey: import.meta.env.VITE_FIREBASE_API_KEY || firebasePublicConfig.apiKey || "",
+  authDomain: import.meta.env.VITE_FIREBASE_AUTH_DOMAIN || firebasePublicConfig.authDomain || "",
+  databaseURL: import.meta.env.VITE_FIREBASE_DATABASE_URL || firebasePublicConfig.databaseURL || "",
+  projectId: import.meta.env.VITE_FIREBASE_PROJECT_ID || firebasePublicConfig.projectId || "",
+  storageBucket: import.meta.env.VITE_FIREBASE_STORAGE_BUCKET || firebasePublicConfig.storageBucket || "",
+  messagingSenderId: import.meta.env.VITE_FIREBASE_MESSAGING_SENDER_ID || firebasePublicConfig.messagingSenderId || "",
+  appId: import.meta.env.VITE_FIREBASE_APP_ID || firebasePublicConfig.appId || "",
+  measurementId: import.meta.env.VITE_FIREBASE_MEASUREMENT_ID || firebasePublicConfig.measurementId || ""
 };
 
 export const isFirebaseConfigured = Boolean(
