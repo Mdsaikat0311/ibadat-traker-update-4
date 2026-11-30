@@ -5,7 +5,8 @@ import {
   Bell,
   Sparkles,
   Sun,
-  Moon
+  Moon,
+  LogIn
 } from 'lucide-react';
 import { IbadatRepository } from '../data/repository';
 import { AppStats, TaskStats, ReminderSetting, ChampionInfo } from '../types/ibadat';
@@ -20,6 +21,8 @@ interface SalahScreenProps {
   nawafilLog: Record<string, boolean>;
   reminders: Record<string, ReminderSetting>;
   isViewingToday: boolean;
+  isLoggedIn?: boolean;
+  onOpenSettings?: () => void;
   onToggleSalah: (key: string) => void;
   onToggleNawafil: (key: string) => void;
   onOpenDetails: (name: string, details: string) => void;
@@ -36,6 +39,8 @@ export const SalahScreen: React.FC<SalahScreenProps> = ({
   nawafilLog,
   reminders,
   isViewingToday,
+  isLoggedIn = false,
+  onOpenSettings,
   onToggleSalah,
   onToggleNawafil,
   onOpenDetails,
@@ -54,15 +59,34 @@ export const SalahScreen: React.FC<SalahScreenProps> = ({
     <div className="space-y-4 pb-20">
       {/* Top Header Section */}
       <div className="flex justify-between items-end mb-2 relative gap-2">
-        <div>
-          <h2 className="text-xl font-bold text-gray-800">সালাত ও ইবাদত</h2>
+        <div className="min-w-0">
+          <h2 className="text-base sm:text-lg font-bold text-gray-800 whitespace-nowrap">সালাত ও ইবাদত</h2>
           {bnDateStr && <p className="text-xs text-gray-500">{bnDateStr}</p>}
         </div>
 
-        <YesterdayChampionCard
-          champion={yesterdayChampion}
-          onClick={() => onOpenLeaderboard('yesterdayPoints', 'গতকালকের সেরা')}
-        />
+        <div className="flex flex-col items-end gap-1.5 shrink-0">
+          {!isLoggedIn && onOpenSettings && (
+            <div className="flex flex-col items-end">
+              <button
+                type="button"
+                onClick={onOpenSettings}
+                className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-xl bg-teal-50 hover:bg-teal-100 text-teal-800 border border-teal-200/90 text-xs font-bold shadow-2xs transition cursor-pointer active:scale-95"
+                title="লগইন বা রেজিস্ট্রেশন করতে সেটিংস পেজে যান"
+              >
+                <LogIn className="w-3.5 h-3.5 text-teal-700 shrink-0" />
+                <span>লগইন / রেজিস্ট্রেশন</span>
+              </button>
+              <span className="text-[10px] text-gray-500 mt-1 text-right leading-tight">
+                সকল ফিচার পাওয়ার জন্য লগইন করতে হবে
+              </span>
+            </div>
+          )}
+
+          <YesterdayChampionCard
+            champion={yesterdayChampion}
+            onClick={() => onOpenLeaderboard('yesterdayPoints', 'গতকালকের সেরা')}
+          />
+        </div>
       </div>
 
       {/* 7 Stats Grid */}

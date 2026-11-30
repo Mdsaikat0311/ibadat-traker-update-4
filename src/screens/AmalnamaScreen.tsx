@@ -14,6 +14,7 @@ interface AmalnamaScreenProps {
   dateDisplayStr?: string;
   onGoToToday?: () => void;
   onOpenSettings?: () => void;
+  isLoggedIn?: boolean;
 
   // Salah props
   appStats: AppStats;
@@ -49,6 +50,7 @@ export const AmalnamaScreen: React.FC<AmalnamaScreenProps> = ({
   dateDisplayStr,
   onGoToToday,
   onOpenSettings,
+  isLoggedIn = false,
   appStats,
   yesterdayChampion,
   salahLog,
@@ -254,6 +256,8 @@ export const AmalnamaScreen: React.FC<AmalnamaScreenProps> = ({
             nawafilLog={nawafilLog}
             reminders={reminders}
             isViewingToday={isViewingToday}
+            isLoggedIn={isLoggedIn}
+            onOpenSettings={onOpenSettings}
             onToggleSalah={onToggleSalah}
             onToggleNawafil={onToggleNawafil}
             onOpenDetails={onOpenDetails}

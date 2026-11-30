@@ -761,6 +761,7 @@ export const App: React.FC = () => {
             dateDisplayStr={dateDisplayStr}
             onGoToToday={handleGoToToday}
             onOpenSettings={() => handleTabChange('settings')}
+            isLoggedIn={Boolean(currentUser)}
             appStats={appStats}
             yesterdayChampion={yesterdayChampion}
             salahLog={salahLog}
